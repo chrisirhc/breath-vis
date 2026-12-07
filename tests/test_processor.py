@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from breath_vis.config import FilterConfig, RoiConfig
+from breath_vis.processor import EulerianLumaProcessor
+
+
+def _make_scene(
+    width: int = 320,
+    height: int = 240,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    base = np.full((height, width), 70.0, dtype=np.float32)
+    # Two opposing-polarity patches (simulating bright chest top + darker shadow fold)
+    pos_patch = np.exp(
+        -(((xx - width * 0.50) ** 2) / 28.0**2 + ((yy - height * 0.48) ** 2) / 24.0**2)
+    )
+    neg_patch = np.exp(
+        -(((xx - width * 0.50) ** 2) / 24.0**2 + ((yy - height * 0.66) ** 2) / 14.0**2)
+    )
+    return base, pos_patch.astype(np.float32), neg_patch.astype(np.float32)
+
+
+def test_detects_in_band_breathing_and_estimates_bpm() -> None:
+    """A 0.40 Hz (24 BPM) torso oscillation with opposing shadow edge should yield ~24 BPM."""
+    base, pos_patch, neg_patch = _make_scene()
+    pattern = 4.0 * pos_patch - 2.0 * neg_patch
+    rng = np.random.default_rng(7)
+
+    proc = EulerianLumaProcessor(
+        roi=RoiConfig(x=0.2, y=0.2, w=0.6, h=0.6),
+        config=FilterConfig(
+            pyramid_level=2,
+            low_hz=0.20,
+            high_hz=1.20,
+            noise_floor=0.25,
+            spatial_blur_ksize=3,
+        ),
+    )
+
+    fps = 10.0
+    freq_hz = 0.40  # 24 BPM
+    last_res = None
+    center_peak = 0.0
+    corner_peak = 0.0
+
+    for i in range(160):  # 16 seconds
+        t = i / fps
+        # Include slow whole-frame IR drift and sensor noise.
+        global_drift = 3.0 * math.sin(2.0 * math.pi * 0.08 * t)
+        breath = math.sin(2.0 * math.pi * freq_hz * t)
+        noise = rng.normal(0.0, 1.0, size=base.shape).astype(np.float32)
+        frame = np.clip(base + global_drift + pattern * breath + noise, 0, 255).astype(np.uint8)
+        res = proc.process(frame, t)
+        last_res = res
+
+        if i > 40:
+            h, w = res.band.shape
+            center_slice = res.band[h // 3 : 2 * h // 3, w // 3 : 2 * w // 3]
+            center_peak = max(center_peak, float(np.max(np.abs(center_slice))))
+            corner_peak = max(corner_peak, float(np.mean(np.abs(res.band[:4, :4]))))
+
+    assert last_res is not None
+    assert center_peak > corner_peak * 4.0
+    assert last_res.bpm is not None
+    assert 21.5 <= last_res.bpm <= 26.5
+    assert last_res.bpm_confidence > 0.3
+
+
+def test_rejects_whole_frame_flicker_and_keyframe_jumps() -> None:
+    """Global flicker and H.264 keyframe jumps should not create strong band output."""
+    rng = np.random.default_rng(123)
+    base = np.full((240, 320), 80.0, dtype=np.float32)
+
+    proc = EulerianLumaProcessor(
+        roi=RoiConfig(x=0.25, y=0.25, w=0.5, h=0.5),
+        config=FilterConfig(
+            pyramid_level=2,
+            low_hz=0.20,
+            high_hz=1.20,
+            keyframe_damp=0.9,
+        ),
+    )
+
+    energies: list[float] = []
+    for i in range(80):
+        t = i / 10.0
+        # Strong 0.5 Hz whole-frame brightness flicker (would fool an un-centered filter!)
+        flicker = 12.0 * math.sin(2.0 * math.pi * 0.5 * t)
+        # Simulated keyframe spatial compression step every 20 frames
+        is_kf = i > 0 and i % 20 == 0
+        kf_step = rng.normal(0.0, 1.2, size=base.shape).astype(np.float32) if is_kf else 0.0
+        frame = np.clip(base + flicker + kf_step, 0, 255).astype(np.uint8)
+        res = proc.process(frame, t, is_keyframe=is_kf)
+        if i > 10:
+            energies.append(res.energy)
+
+    assert max(energies) < 0.35
+
+
+def test_gross_motion_gate_suppresses_ringing_and_recovers() -> None:
+    """A sudden shift (baby rolling) should trigger gating and settle without ringing."""
+    base = np.full((240, 320), 75.0, dtype=np.float32)
+    shifted = base.copy()
+    shifted[60:180, 80:240] = 145.0
+
+    proc = EulerianLumaProcessor(
+        roi=RoiConfig(x=0.2, y=0.2, w=0.6, h=0.6),
+        config=FilterConfig(
+            pyramid_level=2,
+            gross_motion_threshold=6.0,
+        ),
+    )
+
+    # Warm up on static base
+    for i in range(15):
+        proc.process(base.astype(np.uint8), i / 10.0)
+
+    # Trigger big roll/movement at frame 15
+    res_move = proc.process(shifted.astype(np.uint8), 1.5)
+    assert res_move.gross_motion is True
+    assert res_move.energy == 0.0
+
+    # Hold new position for 1.5s; after the ~0.6s hold window, residual ringing should be tiny.
+    post_energies: list[float] = []
+    for i in range(16, 35):
+        res = proc.process(shifted.astype(np.uint8), i / 10.0)
+        if not res.gross_motion:
+            post_energies.append(res.energy)
+
+    assert len(post_energies) > 5
+    assert max(post_energies) < 1.5
+    assert post_energies[-1] < 0.5
+
+
+def test_out_of_band_frequencies_are_attenuated() -> None:
+    """In-band 0.4 Hz oscillation should produce much stronger response than 0.02 Hz drift."""
+    base, pos_patch, _ = _make_scene()
+
+    def run_freq(freq_hz: float) -> float:
+        proc = EulerianLumaProcessor(
+            roi=RoiConfig(x=0.2, y=0.2, w=0.6, h=0.6),
+            config=FilterConfig(pyramid_level=2, low_hz=0.20, high_hz=1.20),
+        )
+        peak = 0.0
+        for i in range(150):
+            t = i / 10.0
+            mod = 5.0 * pos_patch * math.sin(2.0 * math.pi * freq_hz * t)
+            frame = np.clip(base + mod, 0, 255).astype(np.uint8)
+            res = proc.process(frame, t)
+            if i > 40:
+                peak = max(peak, res.energy)
+        return peak
+
+    in_band = run_freq(0.45)
+    very_slow = run_freq(0.02)
+    assert in_band > very_slow * 2.5

@@ -1,0 +1,746 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Breath Vis</title>
+  <style>
+    :root {
+      --bg: #0c0f14;
+      --panel: #141923;
+      --border: #252e3d;
+      --text: #dce3ee;
+      --muted: #8a96aa;
+      --teal: #38d9c0;
+      --amber: #f59e2d;
+      --danger: #ef6461;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 16px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+    }
+    .disclaimer {
+      font-size: 11px;
+      color: var(--muted);
+      background: rgba(245, 158, 45, 0.12);
+      border: 1px solid rgba(245, 158, 45, 0.25);
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+    .header-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    select, button {
+      background: #1b2230;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:hover { border-color: #3f4f69; }
+    button.primary {
+      border-color: rgba(56, 217, 192, 0.45);
+      color: var(--teal);
+    }
+    .pill {
+      font-size: 12px;
+      padding: 4px 9px;
+      border-radius: 999px;
+      background: #1b2230;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.live { color: var(--teal); border-color: rgba(56, 217, 192, 0.4); }
+    .pill.warn { color: var(--amber); border-color: rgba(245, 158, 45, 0.5); }
+
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 310px;
+      gap: 12px;
+      padding: 12px;
+    }
+    @media (max-width: 960px) {
+      main { grid-template-columns: 1fr; }
+    }
+
+    .stage-col {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-width: 0;
+    }
+    .video-card {
+      position: relative;
+      background: #06080b;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 280px;
+    }
+    .video-wrap {
+      position: relative;
+      width: 100%;
+      line-height: 0;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+    }
+    #stream-img {
+      width: 100%;
+      height: auto;
+      display: block;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-user-drag: none;
+      -webkit-touch-callout: none;
+      pointer-events: none;
+    }
+    #roi-canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      cursor: crosshair;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .video-hint {
+      position: absolute;
+      bottom: 8px;
+      right: 10px;
+      font-size: 11px;
+      color: rgba(220, 227, 238, 0.72);
+      background: rgba(12, 15, 20, 0.65);
+      padding: 3px 8px;
+      border-radius: 6px;
+      pointer-events: none;
+    }
+
+    .wave-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .wave-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 6px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .bpm-readout {
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--teal);
+    }
+    #wave-canvas {
+      width: 100%;
+      height: 92px;
+      display: block;
+      background: #0b0e13;
+      border-radius: 6px;
+    }
+
+    aside {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      height: fit-content;
+    }
+    .section-title {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin: 0 0 6px;
+    }
+    .mode-group {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+    }
+    .mode-btn {
+      font-size: 12px;
+      padding: 7px 4px;
+      text-align: center;
+    }
+    .mode-btn.active {
+      background: rgba(56, 217, 192, 0.14);
+      border-color: var(--teal);
+      color: var(--teal);
+    }
+    .control {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .control label {
+      display: flex;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--text);
+    }
+    .control label span { color: var(--muted); font-variant-numeric: tabular-nums; }
+    input[type="range"] {
+      width: 100%;
+      accent-color: var(--teal);
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+    }
+    .legend {
+      display: flex;
+      gap: 12px;
+      font-size: 11px;
+      color: var(--muted);
+      padding-top: 4px;
+      border-top: 1px solid var(--border);
+    }
+    .swatch {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 2px;
+      margin-right: 4px;
+      vertical-align: middle;
+    }
+    .btn-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <h1>Breath Vis</h1>
+      <span class="disclaimer">Visual aid only &middot; not a medical monitor</span>
+    </div>
+    <div class="header-controls">
+      <select id="stream-select"></select>
+      <span id="status-pill" class="pill">connecting</span>
+      <span id="fps-pill" class="pill">-- fps</span>
+      <button id="btn-reset-filter" type="button">Reset Filter</button>
+      <button id="btn-save" type="button" class="primary" hidden>Save YAML</button>
+    </div>
+  </header>
+
+  <main>
+    <div class="stage-col">
+      <div class="video-card">
+        <div class="video-wrap">
+          <img id="stream-img" alt="Live Eulerian motion stream" />
+          <canvas id="roi-canvas"></canvas>
+        </div>
+        <div class="video-hint">Drag or touch-drag on video to set crib/torso ROI</div>
+      </div>
+
+      <div class="wave-card">
+        <div class="wave-header">
+          <div>
+            <span>Respiratory Signal (sign-aligned ROI luma)</span>
+            <span id="motion-badge" style="margin-left:8px;color:var(--amber);display:none;">GROSS MOTION GATED</span>
+          </div>
+          <div>
+            <span class="bpm-readout" id="bpm-value">-- BPM</span>
+            <span id="bpm-conf" style="margin-left:6px;"></span>
+          </div>
+        </div>
+        <canvas id="wave-canvas" width="900" height="92"></canvas>
+      </div>
+    </div>
+
+    <aside>
+      <div>
+        <div class="section-title">Overlay Mode</div>
+        <div class="mode-group">
+          <button class="mode-btn" data-mode="phase" type="button">Phase Glow</button>
+          <button class="mode-btn" data-mode="magnitude" type="button">Heatmap</button>
+          <button class="mode-btn" data-mode="amplified" type="button">Amplified</button>
+        </div>
+      </div>
+
+      <div class="control">
+        <label>Gain <span id="val-gain">35</span></label>
+        <input id="ctrl-gain" type="range" min="1" max="120" step="1" value="35" />
+      </div>
+      <div class="check-row">
+        <label for="ctrl-auto_gain">Auto-Gain (ROI 99th-pct)</label>
+        <input id="ctrl-auto_gain" type="checkbox" checked />
+      </div>
+      <div class="control">
+        <label>Noise Floor <span id="val-noise_floor">0.08</span></label>
+        <input id="ctrl-noise_floor" type="range" min="0" max="2.0" step="0.02" value="0.08" />
+      </div>
+      <div class="control">
+        <label>Overlay Opacity <span id="val-alpha">0.60</span></label>
+        <input id="ctrl-alpha" type="range" min="0" max="1.0" step="0.05" value="0.60" />
+      </div>
+      <div class="control">
+        <label>Bandpass Low (Hz) <span id="val-low_hz">0.20</span></label>
+        <input id="ctrl-low_hz" type="range" min="0.08" max="0.80" step="0.02" value="0.20" />
+      </div>
+      <div class="control">
+        <label>Bandpass High (Hz) <span id="val-high_hz">0.75</span></label>
+        <input id="ctrl-high_hz" type="range" min="0.35" max="2.50" step="0.05" value="0.75" />
+      </div>
+      <div class="control">
+        <label>Pyramid Level <span id="val-pyramid_level">1</span></label>
+        <input id="ctrl-pyramid_level" type="range" min="0" max="4" step="1" value="1" />
+      </div>
+      <div class="control">
+        <label>Keyframe Damp <span id="val-keyframe_damp">0.00</span></label>
+        <input id="ctrl-keyframe_damp" type="range" min="0" max="1.0" step="0.05" value="0.00" />
+      </div>
+      <div class="control">
+        <label>Gross Motion Gate <span id="val-gross_motion_threshold">6.5</span></label>
+        <input id="ctrl-gross_motion_threshold" type="range" min="1.5" max="25.0" step="0.5" value="6.5" />
+      </div>
+
+      <div class="check-row">
+        <label for="ctrl-show_roi_box">Show ROI Outline</label>
+        <input id="ctrl-show_roi_box" type="checkbox" checked />
+      </div>
+      <div class="check-row">
+        <label for="ctrl-show_hud">Burn-in MJPEG HUD</label>
+        <input id="ctrl-show_hud" type="checkbox" />
+      </div>
+
+      <div class="btn-row">
+        <button id="btn-full-roi" type="button">Full Frame ROI</button>
+        <button id="btn-center-roi" type="button">Center Crib ROI</button>
+      </div>
+
+      <div class="legend">
+        <span><i class="swatch" style="background:var(--teal)"></i>Rise / +phase</span>
+        <span><i class="swatch" style="background:var(--amber)"></i>Fall / &minus;phase</span>
+      </div>
+    </aside>
+  </main>
+
+  <script>
+    const state = {
+      streams: [],
+      current: null,
+      roi: { x: 0.25, y: 0.20, w: 0.50, h: 0.60 },
+      filter: {},
+      canSave: false,
+      dragStart: null,
+      dragRect: null,
+      dragSource: null,
+      activePointerId: null,
+      activeTouchId: null,
+      patchTimer: null,
+    };
+
+    const $ = (id) => document.getElementById(id);
+    const streamSelect = $("stream-select");
+    const streamImg = $("stream-img");
+    const roiCanvas = $("roi-canvas");
+    const roiCtx = roiCanvas.getContext("2d");
+    const waveCanvas = $("wave-canvas");
+    const waveCtx = waveCanvas.getContext("2d");
+
+    const SLIDERS = [
+      "gain",
+      "noise_floor",
+      "alpha",
+      "low_hz",
+      "high_hz",
+      "pyramid_level",
+      "keyframe_damp",
+      "gross_motion_threshold",
+    ];
+
+    async function init() {
+      const resp = await fetch("/api/streams");
+      const data = await resp.json();
+      state.streams = data.streams || [];
+      state.canSave = Boolean(data.can_save);
+      $("btn-save").hidden = !state.canSave;
+
+      streamSelect.innerHTML = "";
+      for (const s of state.streams) {
+        const opt = document.createElement("option");
+        opt.value = s.name;
+        opt.textContent = s.label || s.name;
+        streamSelect.appendChild(opt);
+      }
+      if (state.streams.length > 0) {
+        selectStream(state.streams[0].name);
+      }
+      setInterval(pollTelemetry, 220);
+    }
+
+    async function selectStream(name) {
+      state.current = name;
+      streamSelect.value = name;
+      streamImg.src = `/stream/${encodeURIComponent(name)}.mjpg?t=${Date.now()}`;
+      const resp = await fetch(`/api/streams/${encodeURIComponent(name)}/config`);
+      const cfg = await resp.json();
+      state.roi = cfg.roi;
+      state.filter = cfg.filter;
+      syncControls();
+    }
+
+    function syncControls() {
+      for (const key of SLIDERS) {
+        const el = $(`ctrl-${key}`);
+        if (!el || state.filter[key] === undefined) continue;
+        el.value = state.filter[key];
+        $(`val-${key}`).textContent = Number(state.filter[key]).toFixed(
+          key === "gain" || key === "pyramid_level" ? 0 : key === "gross_motion_threshold" ? 1 : 2
+        );
+      }
+      $("ctrl-auto_gain").checked = Boolean(state.filter.auto_gain);
+      $("ctrl-show_roi_box").checked = Boolean(state.filter.show_roi_box);
+      $("ctrl-show_hud").checked = Boolean(state.filter.show_hud);
+      for (const btn of document.querySelectorAll(".mode-btn")) {
+        btn.classList.toggle("active", btn.dataset.mode === state.filter.display_mode);
+      }
+    }
+
+    function schedulePatch(includeRoi = false) {
+      if (!state.current) return;
+      clearTimeout(state.patchTimer);
+      state.patchTimer = setTimeout(async () => {
+        const payload = { filter: state.filter };
+        if (includeRoi) payload.roi = state.roi;
+        const resp = await fetch(`/api/streams/${encodeURIComponent(state.current)}/config`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (resp.ok) {
+          const updated = await resp.json();
+          state.roi = updated.roi;
+          state.filter = updated.filter;
+          syncControls();
+        }
+      }, 90);
+    }
+
+    for (const key of SLIDERS) {
+      const el = $(`ctrl-${key}`);
+      el.addEventListener("input", () => {
+        const num = key === "pyramid_level" ? parseInt(el.value, 10) : parseFloat(el.value);
+        state.filter[key] = num;
+        if (key === "low_hz" && state.filter.high_hz <= num + 0.08) {
+          state.filter.high_hz = Math.min(2.5, Number((num + 0.15).toFixed(2)));
+        }
+        syncControls();
+        schedulePatch(false);
+      });
+    }
+
+    $("ctrl-auto_gain").addEventListener("change", (e) => {
+      state.filter.auto_gain = e.target.checked;
+      schedulePatch(false);
+    });
+    $("ctrl-show_roi_box").addEventListener("change", (e) => {
+      state.filter.show_roi_box = e.target.checked;
+      schedulePatch(false);
+    });
+    $("ctrl-show_hud").addEventListener("change", (e) => {
+      state.filter.show_hud = e.target.checked;
+      schedulePatch(false);
+    });
+    for (const btn of document.querySelectorAll(".mode-btn")) {
+      btn.addEventListener("click", () => {
+        state.filter.display_mode = btn.dataset.mode;
+        syncControls();
+        schedulePatch(false);
+      });
+    }
+
+    streamSelect.addEventListener("change", () => selectStream(streamSelect.value));
+
+    $("btn-reset-filter").addEventListener("click", async () => {
+      if (!state.current) return;
+      await fetch(`/api/streams/${encodeURIComponent(state.current)}/reset`, { method: "POST" });
+    });
+
+    $("btn-save").addEventListener("click", async () => {
+      const resp = await fetch("/api/config/save", { method: "POST" });
+      const btn = $("btn-save");
+      btn.textContent = resp.ok ? "Saved" : "Save Failed";
+      setTimeout(() => { btn.textContent = "Save YAML"; }, 1400);
+    });
+
+    $("btn-full-roi").addEventListener("click", () => {
+      state.roi = { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+      schedulePatch(true);
+    });
+    $("btn-center-roi").addEventListener("click", () => {
+      state.roi = { x: 0.25, y: 0.20, w: 0.50, h: 0.60 };
+      schedulePatch(true);
+    });
+
+    // Interactive click-and-drag + iOS Safari touch-drag ROI selector over video canvas.
+    function resizeRoiCanvas() {
+      const rect = roiCanvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        roiCanvas.width = Math.round(rect.width);
+        roiCanvas.height = Math.round(rect.height);
+      }
+      drawDragRect();
+    }
+
+    function drawDragRect() {
+      roiCtx.clearRect(0, 0, roiCanvas.width, roiCanvas.height);
+      if (!state.dragRect) return;
+      const { x, y, w, h } = state.dragRect;
+      const rx = x * roiCanvas.width;
+      const ry = y * roiCanvas.height;
+      const rw = w * roiCanvas.width;
+      const rh = h * roiCanvas.height;
+      roiCtx.fillStyle = "rgba(56, 217, 192, 0.14)";
+      roiCtx.fillRect(rx, ry, rw, rh);
+      roiCtx.strokeStyle = "#38d9c0";
+      roiCtx.lineWidth = 2;
+      roiCtx.setLineDash([6, 4]);
+      roiCtx.strokeRect(rx, ry, rw, rh);
+      roiCtx.setLineDash([]);
+    }
+
+    function normClientPoint(clientX, clientY) {
+      const rect = roiCanvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        return { x: 0, y: 0 };
+      }
+      return {
+        x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
+        y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)),
+      };
+    }
+
+    function startRoiDrag(source, clientX, clientY) {
+      resizeRoiCanvas();
+      state.dragSource = source;
+      state.dragStart = normClientPoint(clientX, clientY);
+      state.dragRect = null;
+      drawDragRect();
+    }
+
+    function moveRoiDrag(clientX, clientY) {
+      if (!state.dragStart) return;
+      const p = normClientPoint(clientX, clientY);
+      state.dragRect = {
+        x: Math.min(state.dragStart.x, p.x),
+        y: Math.min(state.dragStart.y, p.y),
+        w: Math.abs(p.x - state.dragStart.x),
+        h: Math.abs(p.y - state.dragStart.y),
+      };
+      drawDragRect();
+    }
+
+    function finishRoiDrag(commit) {
+      if (commit && state.dragRect && state.dragRect.w > 0.05 && state.dragRect.h > 0.05) {
+        state.roi = {
+          x: Number(state.dragRect.x.toFixed(4)),
+          y: Number(state.dragRect.y.toFixed(4)),
+          w: Number(state.dragRect.w.toFixed(4)),
+          h: Number(state.dragRect.h.toFixed(4)),
+        };
+        schedulePatch(true);
+      }
+      state.dragStart = null;
+      state.dragRect = null;
+      state.dragSource = null;
+      state.activePointerId = null;
+      state.activeTouchId = null;
+      drawDragRect();
+    }
+
+    function findTouchById(touchList, id) {
+      for (let i = 0; i < touchList.length; i++) {
+        if (touchList[i].identifier === id) return touchList[i];
+      }
+      return null;
+    }
+
+    // Explicit non-passive Touch Events for reliable single-finger ROI drawing on iOS Safari
+    // without Safari hijacking the drag into page scrolling or image callout selection.
+    roiCanvas.addEventListener("touchstart", (evt) => {
+      if (evt.touches.length !== 1) {
+        // Let multi-touch (e.g. pinch-zoom) cancel any active single-finger drag.
+        if (state.dragSource === "touch") finishRoiDrag(false);
+        return;
+      }
+      if (state.dragSource && state.dragSource !== "touch") return;
+      evt.preventDefault();
+      const touch = evt.touches[0];
+      state.activeTouchId = touch.identifier;
+      startRoiDrag("touch", touch.clientX, touch.clientY);
+    }, { passive: false });
+
+    roiCanvas.addEventListener("touchmove", (evt) => {
+      if (state.dragSource !== "touch") return;
+      if (evt.touches.length !== 1) {
+        finishRoiDrag(false);
+        return;
+      }
+      const touch = findTouchById(evt.touches, state.activeTouchId) || evt.touches[0];
+      if (!touch) return;
+      evt.preventDefault();
+      moveRoiDrag(touch.clientX, touch.clientY);
+    }, { passive: false });
+
+    roiCanvas.addEventListener("touchend", (evt) => {
+      if (state.dragSource !== "touch") return;
+      const ended = findTouchById(evt.changedTouches, state.activeTouchId);
+      if (ended) {
+        evt.preventDefault();
+        moveRoiDrag(ended.clientX, ended.clientY);
+        finishRoiDrag(true);
+      } else if (evt.touches.length === 0) {
+        finishRoiDrag(true);
+      }
+    }, { passive: false });
+
+    roiCanvas.addEventListener("touchcancel", () => {
+      if (state.dragSource === "touch") finishRoiDrag(false);
+    }, { passive: false });
+
+    // Pointer Events for desktop mouse / trackpad / stylus (touch handled above).
+    roiCanvas.addEventListener("pointerdown", (evt) => {
+      if (evt.pointerType === "touch") return;
+      if (evt.button !== 0) return;
+      if (state.dragSource && state.dragSource !== "pointer") return;
+      evt.preventDefault();
+      state.activePointerId = evt.pointerId;
+      try {
+        roiCanvas.setPointerCapture(evt.pointerId);
+      } catch (_) {
+        // Some browsers reject capture on synthetic or transient pointers.
+      }
+      startRoiDrag("pointer", evt.clientX, evt.clientY);
+    });
+
+    roiCanvas.addEventListener("pointermove", (evt) => {
+      if (state.dragSource !== "pointer" || evt.pointerId !== state.activePointerId) return;
+      moveRoiDrag(evt.clientX, evt.clientY);
+    });
+
+    roiCanvas.addEventListener("pointerup", (evt) => {
+      if (state.dragSource !== "pointer" || evt.pointerId !== state.activePointerId) return;
+      moveRoiDrag(evt.clientX, evt.clientY);
+      finishRoiDrag(true);
+    });
+
+    roiCanvas.addEventListener("pointercancel", (evt) => {
+      if (state.dragSource !== "pointer" || evt.pointerId !== state.activePointerId) return;
+      finishRoiDrag(false);
+    });
+
+    async function pollTelemetry() {
+      if (!state.current) return;
+      try {
+        const resp = await fetch(`/api/streams/${encodeURIComponent(state.current)}/telemetry`);
+        if (!resp.ok) return;
+        const t = await resp.json();
+
+        const statusEl = $("status-pill");
+        statusEl.textContent = t.status || "unknown";
+        statusEl.className = "pill " + (t.status === "streaming" ? "live" : t.status === "reconnecting" ? "warn" : "");
+        $("fps-pill").textContent = `${t.fps ? t.fps.toFixed(1) : "--"} fps`;
+        $("motion-badge").style.display = t.gross_motion ? "inline" : "none";
+
+        if (t.bpm !== null && t.bpm !== undefined) {
+          $("bpm-value").textContent = `~${t.bpm.toFixed(0)} BPM`;
+          $("bpm-conf").textContent = `conf ${Math.round((t.bpm_confidence || 0) * 100)}%`;
+        } else {
+          $("bpm-value").textContent = "-- BPM";
+          $("bpm-conf").textContent = "listening...";
+        }
+
+        drawWaveform(t.waveform || []);
+      } catch (_) {
+        // Ignore transient polling failures during restart.
+      }
+    }
+
+    function drawWaveform(points) {
+      const w = waveCanvas.width;
+      const h = waveCanvas.height;
+      waveCtx.clearRect(0, 0, w, h);
+
+      // Centerline
+      waveCtx.strokeStyle = "#1f2735";
+      waveCtx.lineWidth = 1;
+      waveCtx.beginPath();
+      waveCtx.moveTo(0, h / 2);
+      waveCtx.lineTo(w, h / 2);
+      waveCtx.stroke();
+
+      if (points.length < 2) return;
+      const vals = points.map((p) => p.v);
+      const maxAbs = Math.max(0.4, ...vals.map((v) => Math.abs(v))) * 1.25;
+
+      waveCtx.lineWidth = 2;
+      waveCtx.strokeStyle = "#38d9c0";
+      waveCtx.beginPath();
+      for (let i = 0; i < vals.length; i++) {
+        const x = (i / (vals.length - 1)) * w;
+        const y = h / 2 - (vals[i] / maxAbs) * (h * 0.42);
+        if (i === 0) waveCtx.moveTo(x, y);
+        else waveCtx.lineTo(x, y);
+      }
+      waveCtx.stroke();
+    }
+
+    window.addEventListener("resize", resizeRoiCanvas);
+    init();
+  </script>
+</body>
+</html>
