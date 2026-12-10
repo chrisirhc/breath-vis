@@ -50,6 +50,9 @@ def test_api_routes_feed_selector_healthz_snapshot_and_save(tmp_path: Path) -> N
         assert "visibilitychange" in resp.text
         assert 'id="btn-tool-pan"' in resp.text
         assert 'id="btn-zoom-roi"' in resp.text
+        assert 'id="btn-copy-link"' in resp.text
+        assert "syncUrlHash" in resp.text
+        assert "parseHashState" in resp.text
         assert "startPinch" in resp.text
 
         # /healthz works without waking idle workers or leaking stream URLs
