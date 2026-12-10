@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -111,3 +112,41 @@ def test_api_routes_feed_selector_healthz_snapshot_and_save(tmp_path: Path) -> N
 
         # Unknown stream returns 404
         assert client.get("/api/streams/missing/config").status_code == 404
+
+
+def test_worker_stays_idle_without_viewers_and_shuts_down_when_unwatched() -> None:
+    cfg = AppConfig(
+        server=ServerConfig(idle_shutdown_seconds=0.6),
+        streams={
+            "camera_a": StreamConfig(
+                url="synthetic://breathing?bpm=24&fps=20&width=160&height=120",
+                label="Camera A",
+                roi=RoiConfig(x=0.2, y=0.2, w=0.6, h=0.6),
+            )
+        },
+    )
+    app = create_app(cfg)
+
+    with TestClient(app) as client:
+        # Telemetry and healthz alone must NEVER start background processing
+        tel0 = client.get("/api/streams/camera_a/telemetry").json()
+        assert tel0["status"] == "idle"
+        assert tel0["frame_seq"] == 0
+
+        # Waking via snapshot produces frames, then with 0 viewers it shuts down to idle
+        snap = client.get("/stream/camera_a/snapshot.jpg")
+        assert snap.status_code == 200
+
+        deadline = time.monotonic() + 3.0
+        final_status = None
+        while time.monotonic() < deadline:
+            h = client.get("/healthz").json()["streams"]["camera_a"]
+            final_status = h
+            if h["status"] == "idle":
+                break
+            time.sleep(0.1)
+
+        assert final_status is not None
+        assert final_status["status"] == "idle"
+        assert final_status["active_clients"] == 0
+        assert final_status["fps"] == 0.0

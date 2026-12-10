@@ -498,6 +498,10 @@
       streamImg.src = `/stream/${encodeURIComponent(state.current)}.mjpg?t=${state.lastImgRefreshMs}`;
     }
 
+    function stopStreamImage() {
+      streamImg.removeAttribute("src");
+    }
+
     async function init() {
       const resp = await fetch("/api/streams", { cache: "no-store" });
       if (resp.status === 401 || resp.status === 403) {
@@ -650,17 +654,22 @@
       schedulePatch(true);
     });
 
-    // Auto-recover MJPEG stream when returning to iOS Safari tab or on transient error.
+    // Stop MJPEG connection immediately when tab is hidden or phone locks so server goes idle;
+    // reconnect automatically when tab becomes visible again.
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible" && state.current) {
+      if (document.visibilityState === "hidden") {
+        stopStreamImage();
+      } else if (document.visibilityState === "visible" && state.current) {
         refreshStreamImage();
       }
     });
+    window.addEventListener("pagehide", stopStreamImage);
     streamImg.addEventListener("error", () => {
-      if (!state.current) return;
+      if (!state.current || document.visibilityState === "hidden") return;
+      if (!streamImg.getAttribute("src")) return;
       if (Date.now() - state.lastImgRefreshMs > 2500) {
         setTimeout(() => {
-          if (document.visibilityState === "visible") refreshStreamImage();
+          if (document.visibilityState === "visible" && state.current) refreshStreamImage();
         }, 1500);
       }
     });

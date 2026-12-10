@@ -25,6 +25,17 @@ class TooManyViewersError(RuntimeError):
     """Raised when a stream reaches its configured concurrent viewer cap."""
 
 
+def format_mjpeg_chunk(jpeg: bytes) -> bytes:
+    """Wrap one JPEG frame as a multipart/x-mixed-replace MJPEG chunk."""
+    return (
+        b"--frame\r\n"
+        b"Content-Type: image/jpeg\r\n"
+        + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+        + jpeg
+        + b"\r\n"
+    )
+
+
 @dataclass(slots=True)
 class RawFrame:
     bgr: np.ndarray
@@ -333,10 +344,9 @@ class StreamWorker:
             }
 
     def get_telemetry(self) -> dict[str, Any]:
-        self.ensure_running()
+        """Read-only telemetry snapshot (never wakes an idle worker)."""
         with self._lock:
             now = time.monotonic()
-            self._last_touch = now
             res = self._last_result
             age = (
                 round(max(0.0, now - self._last_frame_monotonic), 2)
@@ -357,6 +367,8 @@ class StreamWorker:
                 "signal": round(res.signal, 4) if res else 0.0,
                 "energy": round(res.energy, 4) if res else 0.0,
                 "band_p99": round(res.band_p99, 4) if res else 0.0,
+                "noise_sigma": round(res.noise_sigma, 4) if res else 0.0,
+                "coherence": round(res.coherence, 3) if res else 0.0,
                 "motion_metric": round(res.motion_metric, 3) if res else 0.0,
                 "gross_motion": bool(res.gross_motion) if res else False,
                 "waveform": self._processor.get_waveform(max_points=240),
@@ -384,6 +396,34 @@ class StreamWorker:
             self._active_clients += 1
             self._last_touch = time.monotonic()
 
+    def release_viewer(self) -> None:
+        """Release a previously reserved viewer slot and start the idle countdown."""
+        with self._lock:
+            self._active_clients = max(0, self._active_clients - 1)
+            self._last_touch = time.monotonic()
+            self._frame_cond.notify_all()
+
+    def wait_for_frame(
+        self,
+        last_seq: int,
+        timeout: float = 0.5,
+    ) -> tuple[bytes | None, int, bool]:
+        """Wait up to timeout seconds for a frame newer than last_seq.
+
+        Returns (jpeg_or_none, current_seq, stopped).
+        """
+        with self._lock:
+            self._last_touch = time.monotonic()
+            if self._stop_event.is_set():
+                return None, last_seq, True
+            if self._frame_seq == last_seq:
+                self._frame_cond.wait(timeout=timeout)
+            if self._stop_event.is_set():
+                return None, last_seq, True
+            if self._latest_jpeg is None or self._frame_seq == last_seq:
+                return None, last_seq, False
+            return self._latest_jpeg, self._frame_seq, False
+
     def iter_mjpeg(self, *, already_reserved: bool = False) -> Iterator[bytes]:
         """Yield MJPEG multipart chunks for one connected HTTP client."""
         if not already_reserved:
@@ -393,38 +433,35 @@ class StreamWorker:
         self.ensure_running()
 
         try:
-            while not self._stop_event.is_set():
-                with self._lock:
-                    self._last_touch = time.monotonic()
-                    if self._frame_seq == last_seq:
-                        self._frame_cond.wait(timeout=1.0)
-                    if self._latest_jpeg is None or self._frame_seq == last_seq:
-                        continue
-                    jpeg = self._latest_jpeg
-                    last_seq = self._frame_seq
-
-                yield (
-                    b"--frame\r\n"
-                    b"Content-Type: image/jpeg\r\n"
-                    + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
-                    + jpeg
-                    + b"\r\n"
-                )
+            while True:
+                jpeg, last_seq, stopped = self.wait_for_frame(last_seq, timeout=0.5)
+                if stopped:
+                    break
+                if jpeg is None:
+                    continue
+                yield format_mjpeg_chunk(jpeg)
         finally:
-            with self._lock:
-                self._active_clients = max(0, self._active_clients - 1)
-                self._last_touch = time.monotonic()
+            self.release_viewer()
+
+    def _is_idle_expired_locked(self, now: float) -> bool:
+        return (
+            self._active_clients == 0
+            and (now - self._last_touch) >= self._idle_shutdown_seconds
+        )
 
     def _run_loop(self) -> None:
         backoff = 1.0
         while not self._stop_event.is_set():
-            try:
-                with self._lock:
-                    url = self._config.url
-                    loop = self._config.loop
-                    realtime = self._config.realtime
-                    self._status = "connecting"
+            with self._lock:
+                if self._is_idle_expired_locked(time.monotonic()):
+                    self._stop_event.set()
+                    break
+                url = self._config.url
+                loop = self._config.loop
+                realtime = self._config.realtime
+                self._status = "connecting"
 
+            try:
                 if url.startswith("synthetic://"):
                     frame_iter = iter_synthetic_frames(url, self._stop_event, realtime=realtime)
                 else:
@@ -442,8 +479,7 @@ class StreamWorker:
 
                     with self._lock:
                         now = time.monotonic()
-                        idle_for = now - self._last_touch
-                        if self._active_clients == 0 and idle_for > self._idle_shutdown_seconds:
+                        if self._is_idle_expired_locked(now):
                             self._stop_event.set()
                             break
 
@@ -504,6 +540,9 @@ class StreamWorker:
             except Exception as exc:
                 logger.warning("Stream %s error (%s)", self.name, type(exc).__name__)
                 with self._lock:
+                    if self._is_idle_expired_locked(time.monotonic()) or self._active_clients == 0:
+                        self._stop_event.set()
+                        break
                     self._status = "reconnecting"
                     self._reconnects += 1
                     self._last_error = type(exc).__name__
@@ -513,6 +552,10 @@ class StreamWorker:
 
         with self._lock:
             self._status = "idle"
+            self._fps_ema = 0.0
+            self._latest_jpeg = None
+            self._last_result = None
+            self._processor.reset()
             self._frame_cond.notify_all()
 
 

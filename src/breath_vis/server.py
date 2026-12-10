@@ -4,11 +4,12 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Response
+import anyio
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from .config import AppConfig, StreamUpdate
-from .ingest import StreamManager, TooManyViewersError
+from .ingest import StreamManager, TooManyViewersError, format_mjpeg_chunk
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -111,7 +112,7 @@ def create_app(
         return JSONResponse(content={"status": "saved", "path": str(saved)}, headers=_NO_STORE)
 
     @app.get("/stream/{name}.mjpg")
-    def stream_mjpeg(name: str) -> StreamingResponse:
+    async def stream_mjpeg(name: str, request: Request) -> StreamingResponse:
         worker = manager.get_worker(name)
         if worker is None:
             raise HTTPException(status_code=404, detail=f"Unknown stream: {name}")
@@ -119,8 +120,27 @@ def create_app(
             worker.reserve_viewer()
         except TooManyViewersError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        async def _chunks() -> AsyncIterator[bytes]:
+            last_seq = -1
+            worker.ensure_running()
+            try:
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    jpeg, last_seq, stopped = await anyio.to_thread.run_sync(
+                        worker.wait_for_frame, last_seq, 0.5
+                    )
+                    if stopped:
+                        break
+                    if jpeg is None:
+                        continue
+                    yield format_mjpeg_chunk(jpeg)
+            finally:
+                worker.release_viewer()
+
         return StreamingResponse(
-            worker.iter_mjpeg(already_reserved=True),
+            _chunks(),
             media_type="multipart/x-mixed-replace; boundary=frame",
             headers=_NO_STORE,
         )
