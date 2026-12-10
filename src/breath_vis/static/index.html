@@ -139,6 +139,52 @@
       gap: 10px;
       min-width: 0;
     }
+    .video-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+    .tool-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .tool-seg {
+      display: inline-flex;
+      background: #0d1118;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .tool-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      color: var(--muted);
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .tool-btn.active {
+      background: rgba(56, 217, 192, 0.16);
+      border-color: rgba(56, 217, 192, 0.5);
+      color: var(--teal);
+    }
+    .zoom-readout {
+      min-width: 44px;
+      text-align: center;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      color: var(--muted);
+    }
     .video-card {
       position: relative;
       background: #06080b;
@@ -154,9 +200,15 @@
       position: relative;
       width: 100%;
       line-height: 0;
+      overflow: hidden;
       -webkit-user-select: none;
       user-select: none;
       -webkit-touch-callout: none;
+    }
+    .video-stage {
+      width: 100%;
+      transform-origin: 0 0;
+      will-change: transform;
     }
     #stream-img {
       width: 100%;
@@ -179,6 +231,12 @@
       -webkit-user-select: none;
       -webkit-touch-callout: none;
       -webkit-tap-highlight-color: transparent;
+    }
+    #roi-canvas.pan-mode {
+      cursor: grab;
+    }
+    #roi-canvas.pan-mode.panning {
+      cursor: grabbing;
     }
     .video-hint {
       position: absolute;
@@ -316,12 +374,28 @@
 
   <main>
     <div class="stage-col">
+      <div class="video-toolbar">
+        <div class="tool-seg" role="group" aria-label="Interaction mode">
+          <button id="btn-tool-roi" class="tool-btn active" type="button">Draw ROI</button>
+          <button id="btn-tool-pan" class="tool-btn" type="button">Pan / Zoom</button>
+        </div>
+        <div class="tool-group">
+          <button id="btn-zoom-out" type="button" aria-label="Zoom out">&minus;</button>
+          <span id="zoom-readout" class="zoom-readout">1.0&times;</span>
+          <button id="btn-zoom-in" type="button" aria-label="Zoom in">+</button>
+          <button id="btn-zoom-roi" type="button">Zoom ROI</button>
+          <button id="btn-zoom-reset" type="button">Reset View</button>
+        </div>
+      </div>
+
       <div class="video-card">
-        <div class="video-wrap">
-          <img id="stream-img" alt="Live Eulerian motion stream" />
+        <div id="video-wrap" class="video-wrap">
+          <div id="video-stage" class="video-stage">
+            <img id="stream-img" alt="Live Eulerian motion stream" />
+          </div>
           <canvas id="roi-canvas"></canvas>
         </div>
-        <div class="video-hint">Drag or touch-drag on video to set crib/torso ROI</div>
+        <div id="video-hint" class="video-hint">Drag to draw ROI &middot; pinch / scroll to zoom</div>
       </div>
 
       <div class="wave-card">
@@ -416,9 +490,15 @@
       filter: {},
       canSave: false,
       dirty: false,
+      toolMode: "roi", // "roi" | "pan"
+      view: { zoom: 1.0, tx: 0, ty: 0 },
       dragStart: null,
+      dragStartClient: null,
       dragRect: null,
       dragSource: null,
+      dragAction: null, // "roi" | "pan" | "pinch"
+      panOrigin: null,
+      pinchOrigin: null,
       activePointerId: null,
       activeTouchId: null,
       patchTimer: null,
@@ -427,9 +507,13 @@
       stalePolls: 0,
     };
 
+    const MAX_ZOOM = 6.0;
+    const MIN_ZOOM = 1.0;
+
     const $ = (id) => document.getElementById(id);
     const feedTabs = $("feed-tabs");
     const streamSelect = $("stream-select");
+    const videoStage = $("video-stage");
     const streamImg = $("stream-img");
     const roiCanvas = $("roi-canvas");
     const roiCtx = roiCanvas.getContext("2d");
@@ -537,6 +621,7 @@
       state.current = name;
       state.lastFrameSeq = -1;
       state.stalePolls = 0;
+      resetView();
       syncFeedSelector();
       try { localStorage.setItem(STORAGE_KEY, name); } catch (_) {}
       refreshStreamImage();
@@ -674,24 +759,109 @@
       }
     });
 
-    // Interactive click-and-drag + iOS Safari touch-drag ROI selector over video canvas.
+    // Pan / Zoom viewport state + interactive click/touch-drag ROI selector over video canvas.
+    function setToolMode(mode) {
+      state.toolMode = mode;
+      $("btn-tool-roi").classList.toggle("active", mode === "roi");
+      $("btn-tool-pan").classList.toggle("active", mode === "pan");
+      roiCanvas.classList.toggle("pan-mode", mode === "pan");
+      $("video-hint").textContent =
+        mode === "pan"
+          ? "Drag to pan · pinch / scroll to zoom"
+          : "Drag to draw ROI · pinch / scroll to zoom · Shift+drag to pan";
+    }
+
+    function clampView(zoom, tx, ty) {
+      const rect = roiCanvas.getBoundingClientRect();
+      const w = rect.width || 1;
+      const h = rect.height || 1;
+      const z = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, zoom));
+      const minTx = w * (1 - z);
+      const minTy = h * (1 - z);
+      return {
+        zoom: z,
+        tx: Math.max(minTx, Math.min(0, tx)),
+        ty: Math.max(minTy, Math.min(0, ty)),
+      };
+    }
+
+    function applyViewTransform() {
+      const clamped = clampView(state.view.zoom, state.view.tx, state.view.ty);
+      state.view = clamped;
+      videoStage.style.transform =
+        `translate3d(${clamped.tx.toFixed(2)}px, ${clamped.ty.toFixed(2)}px, 0) scale(${clamped.zoom.toFixed(4)})`;
+      $("zoom-readout").textContent = `${clamped.zoom.toFixed(1)}×`;
+      drawDragRect();
+    }
+
+    function zoomAtViewportPoint(targetZoom, vx, vy) {
+      const rect = roiCanvas.getBoundingClientRect();
+      const w = rect.width;
+      const h = rect.height;
+      if (w <= 0 || h <= 0) return;
+      const oldZ = state.view.zoom;
+      const newZ = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, targetZoom));
+      const nx = (vx - state.view.tx) / (w * oldZ);
+      const ny = (vy - state.view.ty) / (h * oldZ);
+      const newTx = vx - nx * w * newZ;
+      const newTy = vy - ny * h * newZ;
+      state.view = clampView(newZ, newTx, newTy);
+      applyViewTransform();
+    }
+
+    function zoomAroundCenter(factor) {
+      const rect = roiCanvas.getBoundingClientRect();
+      zoomAtViewportPoint(state.view.zoom * factor, rect.width / 2, rect.height / 2);
+    }
+
+    function resetView() {
+      state.view = { zoom: 1.0, tx: 0, ty: 0 };
+      applyViewTransform();
+    }
+
+    function zoomToRoi() {
+      const rect = roiCanvas.getBoundingClientRect();
+      const w = rect.width;
+      const h = rect.height;
+      if (w <= 0 || h <= 0 || !state.roi) return;
+      const pad = 1.45;
+      const targetZoom = Math.min(
+        MAX_ZOOM,
+        Math.max(MIN_ZOOM, Math.min(1 / (state.roi.w * pad), 1 / (state.roi.h * pad)))
+      );
+      const cx = state.roi.x + state.roi.w / 2;
+      const cy = state.roi.y + state.roi.h / 2;
+      const tx = w / 2 - cx * w * targetZoom;
+      const ty = h / 2 - cy * h * targetZoom;
+      state.view = clampView(targetZoom, tx, ty);
+      applyViewTransform();
+    }
+
+    $("btn-tool-roi").addEventListener("click", () => setToolMode("roi"));
+    $("btn-tool-pan").addEventListener("click", () => setToolMode("pan"));
+    $("btn-zoom-in").addEventListener("click", () => zoomAroundCenter(1.4));
+    $("btn-zoom-out").addEventListener("click", () => zoomAroundCenter(1 / 1.4));
+    $("btn-zoom-reset").addEventListener("click", resetView);
+    $("btn-zoom-roi").addEventListener("click", zoomToRoi);
+
     function resizeRoiCanvas() {
       const rect = roiCanvas.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
         roiCanvas.width = Math.round(rect.width);
         roiCanvas.height = Math.round(rect.height);
       }
-      drawDragRect();
+      applyViewTransform();
     }
 
     function drawDragRect() {
       roiCtx.clearRect(0, 0, roiCanvas.width, roiCanvas.height);
       if (!state.dragRect) return;
       const { x, y, w, h } = state.dragRect;
-      const rx = x * roiCanvas.width;
-      const ry = y * roiCanvas.height;
-      const rw = w * roiCanvas.width;
-      const rh = h * roiCanvas.height;
+      const z = state.view.zoom;
+      const rx = state.view.tx + x * roiCanvas.width * z;
+      const ry = state.view.ty + y * roiCanvas.height * z;
+      const rw = w * roiCanvas.width * z;
+      const rh = h * roiCanvas.height * z;
       roiCtx.fillStyle = "rgba(56, 217, 192, 0.14)";
       roiCtx.fillRect(rx, ry, rw, rh);
       roiCtx.strokeStyle = "#38d9c0";
@@ -706,18 +876,35 @@
       if (rect.width <= 0 || rect.height <= 0) {
         return { x: 0, y: 0 };
       }
+      const vx = clientX - rect.left;
+      const vy = clientY - rect.top;
+      const z = state.view.zoom;
       return {
-        x: Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)),
-        y: Math.max(0, Math.min(1, (clientY - rect.top) / rect.height)),
+        x: Math.max(0, Math.min(1, (vx - state.view.tx) / (rect.width * z))),
+        y: Math.max(0, Math.min(1, (vy - state.view.ty) / (rect.height * z))),
       };
     }
 
     function startRoiDrag(source, clientX, clientY) {
       resizeRoiCanvas();
       state.dragSource = source;
+      state.dragAction = "roi";
       state.dragStart = normClientPoint(clientX, clientY);
+      state.dragStartClient = { x: clientX, y: clientY };
       state.dragRect = null;
       drawDragRect();
+    }
+
+    function startPanDrag(source, clientX, clientY) {
+      state.dragSource = source;
+      state.dragAction = "pan";
+      state.panOrigin = {
+        x: clientX,
+        y: clientY,
+        tx: state.view.tx,
+        ty: state.view.ty,
+      };
+      roiCanvas.classList.add("panning");
     }
 
     function moveRoiDrag(clientX, clientY) {
@@ -732,21 +919,40 @@
       drawDragRect();
     }
 
-    function finishRoiDrag(commit) {
-      if (commit && state.dragRect && state.dragRect.w > 0.05 && state.dragRect.h > 0.05) {
-        state.roi = {
-          x: Number(state.dragRect.x.toFixed(4)),
-          y: Number(state.dragRect.y.toFixed(4)),
-          w: Number(state.dragRect.w.toFixed(4)),
-          h: Number(state.dragRect.h.toFixed(4)),
-        };
-        schedulePatch(true);
+    function movePanDrag(clientX, clientY) {
+      if (!state.panOrigin) return;
+      const dx = clientX - state.panOrigin.x;
+      const dy = clientY - state.panOrigin.y;
+      state.view = clampView(state.view.zoom, state.panOrigin.tx + dx, state.panOrigin.ty + dy);
+      applyViewTransform();
+    }
+
+    function finishInteraction(commit) {
+      if (commit && state.dragAction === "roi" && state.dragRect) {
+        const z = state.view.zoom;
+        const rect = roiCanvas.getBoundingClientRect();
+        const pxW = state.dragRect.w * (rect.width || 1) * z;
+        const pxH = state.dragRect.h * (rect.height || 1) * z;
+        if (pxW >= 12 && pxH >= 12 && state.dragRect.w >= 0.02 && state.dragRect.h >= 0.02) {
+          state.roi = {
+            x: Number(state.dragRect.x.toFixed(4)),
+            y: Number(state.dragRect.y.toFixed(4)),
+            w: Number(state.dragRect.w.toFixed(4)),
+            h: Number(state.dragRect.h.toFixed(4)),
+          };
+          schedulePatch(true);
+        }
       }
       state.dragStart = null;
+      state.dragStartClient = null;
       state.dragRect = null;
       state.dragSource = null;
+      state.dragAction = null;
+      state.panOrigin = null;
+      state.pinchOrigin = null;
       state.activePointerId = null;
       state.activeTouchId = null;
+      roiCanvas.classList.remove("panning");
       drawDragRect();
     }
 
@@ -757,75 +963,157 @@
       return null;
     }
 
-    // Explicit non-passive Touch Events for reliable single-finger ROI drawing on iOS Safari
-    // without Safari hijacking the drag into page scrolling or image callout selection.
+    function touchPairGeometry(t0, t1) {
+      const rect = roiCanvas.getBoundingClientRect();
+      const cx = (t0.clientX + t1.clientX) / 2 - rect.left;
+      const cy = (t0.clientY + t1.clientY) / 2 - rect.top;
+      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+      return { cx, cy, dist: Math.max(10, dist), w: rect.width || 1, h: rect.height || 1 };
+    }
+
+    function startPinch(t0, t1) {
+      const g = touchPairGeometry(t0, t1);
+      state.dragSource = "touch";
+      state.dragAction = "pinch";
+      state.dragStart = null;
+      state.dragRect = null;
+      drawDragRect();
+      state.pinchOrigin = {
+        dist: g.dist,
+        zoom: state.view.zoom,
+        // Normalized video point initially under pinch center stays anchored under fingers.
+        anchorNx: (g.cx - state.view.tx) / (g.w * state.view.zoom),
+        anchorNy: (g.cy - state.view.ty) / (g.h * state.view.zoom),
+      };
+    }
+
+    // Explicit non-passive Touch Events for iOS Safari:
+    // - 2 fingers ALWAYS pinch-zoom & pan smoothly inside the video viewport
+    // - 1 finger draws ROI in "roi" mode or pans in "pan" mode
     roiCanvas.addEventListener("touchstart", (evt) => {
+      if (evt.touches.length === 2) {
+        evt.preventDefault();
+        startPinch(evt.touches[0], evt.touches[1]);
+        return;
+      }
       if (evt.touches.length !== 1) {
-        if (state.dragSource === "touch") finishRoiDrag(false);
+        if (state.dragSource === "touch") finishInteraction(false);
         return;
       }
       if (state.dragSource && state.dragSource !== "touch") return;
       evt.preventDefault();
       const touch = evt.touches[0];
       state.activeTouchId = touch.identifier;
-      startRoiDrag("touch", touch.clientX, touch.clientY);
+      if (state.toolMode === "pan") {
+        startPanDrag("touch", touch.clientX, touch.clientY);
+      } else {
+        startRoiDrag("touch", touch.clientX, touch.clientY);
+      }
     }, { passive: false });
 
     roiCanvas.addEventListener("touchmove", (evt) => {
       if (state.dragSource !== "touch") return;
+      if (evt.touches.length === 2) {
+        evt.preventDefault();
+        if (state.dragAction !== "pinch" || !state.pinchOrigin) {
+          startPinch(evt.touches[0], evt.touches[1]);
+          return;
+        }
+        const g = touchPairGeometry(evt.touches[0], evt.touches[1]);
+        const newZoom = Math.max(
+          MIN_ZOOM,
+          Math.min(MAX_ZOOM, state.pinchOrigin.zoom * (g.dist / state.pinchOrigin.dist))
+        );
+        const newTx = g.cx - state.pinchOrigin.anchorNx * g.w * newZoom;
+        const newTy = g.cy - state.pinchOrigin.anchorNy * g.h * newZoom;
+        state.view = clampView(newZoom, newTx, newTy);
+        applyViewTransform();
+        return;
+      }
+      if (state.dragAction === "pinch") return;
       if (evt.touches.length !== 1) {
-        finishRoiDrag(false);
+        finishInteraction(false);
         return;
       }
       const touch = findTouchById(evt.touches, state.activeTouchId) || evt.touches[0];
       if (!touch) return;
       evt.preventDefault();
-      moveRoiDrag(touch.clientX, touch.clientY);
+      if (state.dragAction === "pan") {
+        movePanDrag(touch.clientX, touch.clientY);
+      } else {
+        moveRoiDrag(touch.clientX, touch.clientY);
+      }
     }, { passive: false });
 
     roiCanvas.addEventListener("touchend", (evt) => {
       if (state.dragSource !== "touch") return;
+      if (state.dragAction === "pinch") {
+        if (evt.touches.length < 2) {
+          evt.preventDefault();
+          finishInteraction(false);
+        }
+        return;
+      }
       const ended = findTouchById(evt.changedTouches, state.activeTouchId);
       if (ended) {
         evt.preventDefault();
-        moveRoiDrag(ended.clientX, ended.clientY);
-        finishRoiDrag(true);
+        if (state.dragAction === "roi") moveRoiDrag(ended.clientX, ended.clientY);
+        finishInteraction(state.dragAction === "roi");
       } else if (evt.touches.length === 0) {
-        finishRoiDrag(true);
+        finishInteraction(state.dragAction === "roi");
       }
     }, { passive: false });
 
     roiCanvas.addEventListener("touchcancel", () => {
-      if (state.dragSource === "touch") finishRoiDrag(false);
+      if (state.dragSource === "touch") finishInteraction(false);
+    }, { passive: false });
+
+    // Desktop scroll / trackpad pinch zoom centered on cursor.
+    roiCanvas.addEventListener("wheel", (evt) => {
+      evt.preventDefault();
+      const rect = roiCanvas.getBoundingClientRect();
+      const vx = evt.clientX - rect.left;
+      const vy = evt.clientY - rect.top;
+      const factor = Math.exp(-evt.deltaY * (evt.ctrlKey ? 0.01 : 0.0025));
+      zoomAtViewportPoint(state.view.zoom * factor, vx, vy);
     }, { passive: false });
 
     // Pointer Events for desktop mouse / trackpad / stylus (touch handled above).
     roiCanvas.addEventListener("pointerdown", (evt) => {
       if (evt.pointerType === "touch") return;
-      if (evt.button !== 0) return;
+      if (evt.button !== 0 && evt.button !== 1) return;
       if (state.dragSource && state.dragSource !== "pointer") return;
       evt.preventDefault();
       state.activePointerId = evt.pointerId;
       try {
         roiCanvas.setPointerCapture(evt.pointerId);
       } catch (_) {}
-      startRoiDrag("pointer", evt.clientX, evt.clientY);
+      const wantsPan = state.toolMode === "pan" || evt.shiftKey || evt.button === 1;
+      if (wantsPan) {
+        startPanDrag("pointer", evt.clientX, evt.clientY);
+      } else {
+        startRoiDrag("pointer", evt.clientX, evt.clientY);
+      }
     });
 
     roiCanvas.addEventListener("pointermove", (evt) => {
       if (state.dragSource !== "pointer" || evt.pointerId !== state.activePointerId) return;
-      moveRoiDrag(evt.clientX, evt.clientY);
+      if (state.dragAction === "pan") {
+        movePanDrag(evt.clientX, evt.clientY);
+      } else {
+        moveRoiDrag(evt.clientX, evt.clientY);
+      }
     });
 
     roiCanvas.addEventListener("pointerup", (evt) => {
       if (state.dragSource !== "pointer" || evt.pointerId !== state.activePointerId) return;
-      moveRoiDrag(evt.clientX, evt.clientY);
-      finishRoiDrag(true);
+      if (state.dragAction === "roi") moveRoiDrag(evt.clientX, evt.clientY);
+      finishInteraction(state.dragAction === "roi");
     });
 
     roiCanvas.addEventListener("pointercancel", (evt) => {
       if (state.dragSource !== "pointer" || evt.pointerId !== state.activePointerId) return;
-      finishRoiDrag(false);
+      finishInteraction(false);
     });
 
     async function pollTelemetry() {
