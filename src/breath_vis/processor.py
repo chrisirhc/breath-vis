@@ -333,9 +333,9 @@ class EulerianLumaProcessor:
         mean_energy = float(np.mean(energies))
         coherence = round(float(np.clip(rms / (mean_energy + 1e-6), 0.0, 1.0)), 3)
 
-        # Empty-crib noise has both very low coherent amplitude and low spatial coherence.
-        min_rms = max(0.10, 0.35 * self._noise_sigma_ema)
-        if rms < min_rms or coherence < 0.35:
+        # Reject empty-crib noise on both dark IR (low rms / low p99) and bright daylight
+        # (low spatial coherence), while allowing low-bitrate signals.
+        if rms < 0.028 or self._band_p99_ema < 0.42 or coherence < 0.14:
             return None, 0.0, coherence
 
         window = np.hanning(n_samples)
@@ -360,9 +360,9 @@ class EulerianLumaProcessor:
         ):
             return None, 0.0, coherence
 
-        # Reject if sub-band slow drift (< low_hz) dominates the candidate peak.
+        # Reject if sub-band slow drift (< low_hz) is significant relative to the peak.
         sub_mask = (freqs >= 0.04) & (freqs < self.config.low_hz)
-        if np.any(sub_mask) and float(np.max(spectrum[sub_mask])) > 0.85 * peak_power:
+        if np.any(sub_mask) and float(np.max(spectrum[sub_mask])) > 0.35 * peak_power:
             return None, 0.0, coherence
 
         # Measure narrowband prominence against median broadband power (excluding main lobe).
@@ -375,7 +375,7 @@ class EulerianLumaProcessor:
         snr_broad = peak_power / (noise_floor_power + 1e-12)
         band_fraction = peak_power / (float(np.sum(spectrum[band_indices])) + 1e-12)
 
-        if snr_broad < 10.0 or band_fraction < 0.28:
+        if snr_broad < 12.0 or band_fraction < 0.34:
             return None, 0.0, coherence
 
         # Parabolic interpolation around peak bin for smoother BPM readout.

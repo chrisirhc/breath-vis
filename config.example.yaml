@@ -21,10 +21,10 @@ streams:
     filter:
       pyramid_level: 1
       low_hz: 0.20
-      high_hz: 0.75
-      gain: 35.0
+      high_hz: 0.85
+      gain: 45.0
       auto_gain: true
-      noise_floor: 0.08
+      noise_floor: 0.18
       alpha: 0.60
       gross_motion_threshold: 6.5
       keyframe_damp: 0.0
@@ -44,10 +44,10 @@ streams:
     filter:
       pyramid_level: 1
       low_hz: 0.20
-      high_hz: 0.75
-      gain: 35.0
+      high_hz: 0.85
+      gain: 45.0
       auto_gain: true
-      noise_floor: 0.08
+      noise_floor: 0.18
       alpha: 0.60
       gross_motion_threshold: 6.5
       keyframe_damp: 0.0
