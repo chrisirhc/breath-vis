@@ -385,6 +385,7 @@
           <button id="btn-zoom-in" type="button" aria-label="Zoom in">+</button>
           <button id="btn-zoom-roi" type="button">Zoom ROI</button>
           <button id="btn-zoom-reset" type="button">Reset View</button>
+          <button id="btn-copy-link" type="button" title="Copy URL with stream &amp; ROI hash">Copy Link</button>
         </div>
       </div>
 
@@ -586,6 +587,49 @@
       streamImg.removeAttribute("src");
     }
 
+    function parseHashState() {
+      const raw = (window.location.hash || "").replace(/^#/, "");
+      if (!raw) return { stream: null, roi: null };
+      const params = new URLSearchParams(raw);
+      const stream = params.get("stream") || null;
+      let roi = null;
+      const roiRaw = params.get("roi");
+      if (roiRaw) {
+        const parts = roiRaw.split(",").map((v) => Number(v));
+        if (parts.length === 4 && parts.every((v) => Number.isFinite(v))) {
+          const [x, y, w, h] = parts;
+          if (x >= 0 && x < 1 && y >= 0 && y < 1 && w >= 0.02 && w <= 1 && h >= 0.02 && h <= 1) {
+            roi = {
+              x: Number(x.toFixed(4)),
+              y: Number(y.toFixed(4)),
+              w: Number(Math.min(w, 1 - x).toFixed(4)),
+              h: Number(Math.min(h, 1 - y).toFixed(4)),
+            };
+          }
+        }
+      }
+      return { stream, roi };
+    }
+
+    function syncUrlHash() {
+      if (!state.current || !state.roi) return;
+      const params = new URLSearchParams();
+      params.set("stream", state.current);
+      const { x, y, w, h } = state.roi;
+      params.set(
+        "roi",
+        [x, y, w, h].map((v) => Number(v).toFixed(4)).join(",")
+      );
+      const nextHash = "#" + params.toString();
+      if (window.location.hash !== nextHash) {
+        try {
+          history.replaceState(null, "", nextHash);
+        } catch (_) {
+          window.location.hash = nextHash;
+        }
+      }
+    }
+
     async function init() {
       const resp = await fetch("/api/streams", { cache: "no-store" });
       if (resp.status === 401 || resp.status === 403) {
@@ -599,6 +643,7 @@
 
       renderFeedSelector();
 
+      const hashState = parseHashState();
       const params = new URLSearchParams(window.location.search);
       const queryStream = params.get("stream");
       const savedStream = (() => {
@@ -606,17 +651,18 @@
       })();
       const names = new Set(state.streams.map((s) => s.name));
       const initial =
+        (hashState.stream && names.has(hashState.stream) && hashState.stream) ||
         (queryStream && names.has(queryStream) && queryStream) ||
         (savedStream && names.has(savedStream) && savedStream) ||
         (state.streams[0] && state.streams[0].name);
 
       if (initial) {
-        await selectStream(initial);
+        await selectStream(initial, hashState.roi);
       }
       setInterval(pollTelemetry, 250);
     }
 
-    async function selectStream(name) {
+    async function selectStream(name, overrideRoi = null) {
       if (!name) return;
       state.current = name;
       state.lastFrameSeq = -1;
@@ -631,6 +677,13 @@
       state.roi = cfg.roi;
       state.filter = cfg.filter;
       syncControls();
+      if (overrideRoi) {
+        state.roi = overrideRoi;
+        syncUrlHash();
+        schedulePatch(true);
+      } else {
+        syncUrlHash();
+      }
       pollTelemetry();
     }
 
@@ -653,6 +706,7 @@
 
     function schedulePatch(includeRoi = false) {
       if (!state.current) return;
+      if (includeRoi) syncUrlHash();
       setDirty(true);
       clearTimeout(state.patchTimer);
       state.patchTimer = setTimeout(async () => {
@@ -668,6 +722,7 @@
           state.roi = updated.roi;
           state.filter = updated.filter;
           syncControls();
+          if (includeRoi) syncUrlHash();
         }
       }, 90);
     }
@@ -843,6 +898,29 @@
     $("btn-zoom-out").addEventListener("click", () => zoomAroundCenter(1 / 1.4));
     $("btn-zoom-reset").addEventListener("click", resetView);
     $("btn-zoom-roi").addEventListener("click", zoomToRoi);
+    $("btn-copy-link").addEventListener("click", async () => {
+      syncUrlHash();
+      const btn = $("btn-copy-link");
+      try {
+        await navigator.clipboard.writeText(window.location.href);
+        btn.textContent = "Copied";
+      } catch (_) {
+        window.prompt("Copy shareable ROI URL:", window.location.href);
+        btn.textContent = "Copy Link";
+      }
+      setTimeout(() => { btn.textContent = "Copy Link"; }, 1400);
+    });
+
+    window.addEventListener("hashchange", () => {
+      const h = parseHashState();
+      const names = new Set(state.streams.map((s) => s.name));
+      if (h.stream && names.has(h.stream) && h.stream !== state.current) {
+        selectStream(h.stream, h.roi);
+      } else if (h.roi && state.current) {
+        state.roi = h.roi;
+        schedulePatch(true);
+      }
+    });
 
     function resizeRoiCanvas() {
       const rect = roiCanvas.getBoundingClientRect();
