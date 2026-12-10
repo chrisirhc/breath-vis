@@ -45,10 +45,10 @@ class FilterConfig(BaseModel):
 
     pyramid_level: int = Field(default=1, ge=0, le=4)
     low_hz: float = Field(default=0.20, ge=0.05, le=2.0)
-    high_hz: float = Field(default=0.75, ge=0.20, le=4.5)
-    gain: float = Field(default=35.0, ge=1.0, le=120.0)
+    high_hz: float = Field(default=0.85, ge=0.20, le=4.5)
+    gain: float = Field(default=45.0, ge=1.0, le=120.0)
     auto_gain: bool = Field(default=True)
-    noise_floor: float = Field(default=0.08, ge=0.0, le=10.0)
+    noise_floor: float = Field(default=0.18, ge=0.0, le=10.0)
     alpha: float = Field(default=0.60, ge=0.0, le=1.0)
     gross_motion_threshold: float = Field(default=6.5, ge=1.0, le=50.0)
     keyframe_damp: float = Field(default=0.0, ge=0.0, le=1.0)
