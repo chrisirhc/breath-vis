@@ -16,15 +16,19 @@ class RoiConfig(BaseModel):
 
     x: float = Field(default=0.0, ge=0.0, lt=1.0)
     y: float = Field(default=0.0, ge=0.0, lt=1.0)
-    w: float = Field(default=1.0, gt=0.02, le=1.0)
-    h: float = Field(default=1.0, gt=0.02, le=1.0)
+    w: float = Field(default=1.0, gt=0.015, le=1.0)
+    h: float = Field(default=1.0, gt=0.015, le=1.0)
 
     @model_validator(mode="after")
     def _clamp_bounds(self) -> RoiConfig:
         if self.x + self.w > 1.0:
-            self.w = max(0.05, 1.0 - self.x)
+            self.w = max(0.02, 1.0 - self.x)
+            if self.x + self.w > 1.0:
+                self.x = max(0.0, 1.0 - self.w)
         if self.y + self.h > 1.0:
-            self.h = max(0.05, 1.0 - self.y)
+            self.h = max(0.02, 1.0 - self.y)
+            if self.y + self.h > 1.0:
+                self.y = max(0.0, 1.0 - self.h)
         return self
 
     def to_pixels(self, width: int, height: int) -> tuple[int, int, int, int]:

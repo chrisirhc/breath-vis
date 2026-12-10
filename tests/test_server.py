@@ -48,6 +48,9 @@ def test_api_routes_feed_selector_healthz_snapshot_and_save(tmp_path: Path) -> N
         assert '"touchstart"' in resp.text
         assert "passive: false" in resp.text
         assert "visibilitychange" in resp.text
+        assert 'id="btn-tool-pan"' in resp.text
+        assert 'id="btn-zoom-roi"' in resp.text
+        assert "startPinch" in resp.text
 
         # /healthz works without waking idle workers or leaking stream URLs
         health = client.get("/healthz")
@@ -109,6 +112,14 @@ def test_api_routes_feed_selector_healthz_snapshot_and_save(tmp_path: Path) -> N
         reloaded = load_config(cfg_path)
         assert reloaded.streams["camera_b"].filter.display_mode == "amplified"
         assert reloaded.streams["camera_b"].filter.gain == 32.0
+
+        # Tight zoomed-in ROI (down to 3% x 3%) is accepted cleanly
+        tight = client.patch(
+            "/api/streams/camera_a/config",
+            json={"roi": {"x": 0.45, "y": 0.42, "w": 0.03, "h": 0.03}},
+        )
+        assert tight.status_code == 200
+        assert tight.json()["roi"]["w"] == 0.03
 
         # Unknown stream returns 404
         assert client.get("/api/streams/missing/config").status_code == 404
