@@ -1,15 +1,18 @@
-# Copy to config.yaml and adjust your Synology NAS IP if needed.
-# Keep recorded video samples and local config.yaml outside Git.
+# Copy to config.yaml (or data/config.yaml for Docker) and replace example URLs if needed.
+# Keep recorded video samples and local config files outside Git.
 server:
   host: 127.0.0.1
   port: 8092
   jpeg_quality: 80
+  max_output_width: 1280
   idle_shutdown_seconds: 30.0
+  stall_timeout_seconds: 8.0
+  max_clients_per_stream: 8
 
 streams:
   camera_a:
     url: rtsp://example.invalid:8554/camera_a
-    label: "Nanit Camera A"
+    label: "Camera A"
     roi:
       x: 0.25
       y: 0.20
@@ -32,19 +35,23 @@ streams:
 
   camera_b:
     url: rtsp://example.invalid:8554/camera_b
-    label: "Nanit Camera B"
+    label: "Camera B"
     roi:
       x: 0.25
       y: 0.20
       w: 0.50
       h: 0.60
-
-  # Built-in synthetic 10 fps noisy IR test stream (24 BPM breathing patch + flicker)
-  synthetic:
-    url: synthetic://breathing?bpm=24&fps=10
-    label: "Synthetic Demo (24 BPM)"
-    roi:
-      x: 0.25
-      y: 0.20
-      w: 0.50
-      h: 0.60
+    filter:
+      pyramid_level: 1
+      low_hz: 0.20
+      high_hz: 0.75
+      gain: 35.0
+      auto_gain: true
+      noise_floor: 0.08
+      alpha: 0.60
+      gross_motion_threshold: 6.5
+      keyframe_damp: 0.0
+      spatial_blur_ksize: 5
+      display_mode: phase
+      show_roi_box: true
+      show_hud: false

@@ -21,6 +21,10 @@ from .processor import EulerianLumaProcessor, ProcessedFrame
 logger = logging.getLogger(__name__)
 
 
+class TooManyViewersError(RuntimeError):
+    """Raised when a stream reaches its configured concurrent viewer cap."""
+
+
 @dataclass(slots=True)
 class RawFrame:
     bgr: np.ndarray
@@ -140,6 +144,7 @@ def iter_av_frames(
     *,
     loop: bool = True,
     realtime: bool = True,
+    stall_timeout_seconds: float = 8.0,
 ) -> Iterator[RawFrame]:
     """Yield decoded frames from an RTSP stream or local video file using PyAV."""
     is_network = url.startswith(("rtsp://", "rtsps://", "rtmp://", "http://", "https://"))
@@ -147,19 +152,24 @@ def iter_av_frames(
 
     options: dict[str, str] = {}
     if url.startswith(("rtsp://", "rtsps://")):
+        timeout_us = str(int(max(2.0, stall_timeout_seconds) * 1_000_000))
         options = {
             "rtsp_transport": "tcp",
             "fflags": "nobuffer",
             "flags": "low_delay",
-            "stimeout": "5000000",
+            "stimeout": timeout_us,
         }
 
+    av_timeout: tuple[float, float] | None = (
+        (6.0, max(2.0, stall_timeout_seconds)) if is_network else None
+    )
+
     while not stop_event.is_set():
-        container = av.open(source, options=options, timeout=8.0 if is_network else None)
+        container = av.open(source, options=options, timeout=av_timeout)
         try:
             video_stream = next((s for s in container.streams if s.type == "video"), None)
             if video_stream is None:
-                raise RuntimeError(f"No video stream found in {url}")
+                raise RuntimeError("No video stream found in configured source")
             video_stream.thread_type = "AUTO"
 
             avg_fps = float(video_stream.average_rate) if video_stream.average_rate else 10.0
@@ -219,12 +229,18 @@ class StreamWorker:
         config: StreamConfig,
         *,
         jpeg_quality: int = 80,
+        max_output_width: int = 1280,
         idle_shutdown_seconds: float = 30.0,
+        stall_timeout_seconds: float = 8.0,
+        max_clients: int = 8,
     ) -> None:
         self.name = name
         self._config = config.model_copy(deep=True)
         self._jpeg_quality = jpeg_quality
+        self._max_output_width = max_output_width
         self._idle_shutdown_seconds = idle_shutdown_seconds
+        self._stall_timeout_seconds = stall_timeout_seconds
+        self._max_clients = max_clients
 
         self._lock = threading.Lock()
         self._frame_cond = threading.Condition(self._lock)
@@ -240,6 +256,8 @@ class StreamWorker:
 
         self._latest_jpeg: bytes | None = None
         self._frame_seq: int = 0
+        self._last_frame_monotonic: float | None = None
+        self._reconnects: int = 0
         self._status: str = "idle"
         self._last_error: str | None = None
         self._fps_ema: float = 0.0
@@ -296,16 +314,42 @@ class StreamWorker:
             self._processor.reset()
             self._last_result = None
 
+    def health_snapshot(self) -> dict[str, Any]:
+        """Non-mutating status snapshot for /healthz (does not start idle workers)."""
+        with self._lock:
+            now = time.monotonic()
+            age = (
+                round(max(0.0, now - self._last_frame_monotonic), 2)
+                if self._last_frame_monotonic is not None
+                else None
+            )
+            return {
+                "status": self._status,
+                "active_clients": self._active_clients,
+                "frame_seq": self._frame_seq,
+                "frame_age_seconds": age,
+                "fps": round(self._fps_ema, 1),
+                "reconnects": self._reconnects,
+            }
+
     def get_telemetry(self) -> dict[str, Any]:
         self.ensure_running()
         with self._lock:
-            self._last_touch = time.monotonic()
+            now = time.monotonic()
+            self._last_touch = now
             res = self._last_result
+            age = (
+                round(max(0.0, now - self._last_frame_monotonic), 2)
+                if self._last_frame_monotonic is not None
+                else None
+            )
             return {
                 "stream": self.name,
                 "label": self._config.label or self.name,
                 "status": self._status,
                 "error": self._last_error,
+                "frame_seq": self._frame_seq,
+                "frame_age_seconds": age,
                 "fps": round(self._fps_ema, 1),
                 "frame_size": list(self._frame_size) if self._frame_size else None,
                 "bpm": res.bpm if res else None,
@@ -330,13 +374,23 @@ class StreamWorker:
                 self._frame_cond.wait(timeout=remaining)
             return self._latest_jpeg
 
-    def iter_mjpeg(self) -> Iterator[bytes]:
-        """Yield MJPEG multipart chunks for one connected HTTP client."""
-        self.ensure_running()
+    def reserve_viewer(self) -> None:
+        """Reserve a viewer slot before starting an MJPEG response; raises if at capacity."""
         with self._lock:
+            if self._active_clients >= self._max_clients:
+                raise TooManyViewersError(
+                    f"Stream {self.name} reached max viewers ({self._max_clients})"
+                )
             self._active_clients += 1
             self._last_touch = time.monotonic()
-            last_seq = -1
+
+    def iter_mjpeg(self, *, already_reserved: bool = False) -> Iterator[bytes]:
+        """Yield MJPEG multipart chunks for one connected HTTP client."""
+        if not already_reserved:
+            self.reserve_viewer()
+
+        last_seq = -1
+        self.ensure_running()
 
         try:
             while not self._stop_event.is_set():
@@ -379,6 +433,7 @@ class StreamWorker:
                         self._stop_event,
                         loop=loop,
                         realtime=realtime,
+                        stall_timeout_seconds=self._stall_timeout_seconds,
                     )
 
                 for raw in frame_iter:
@@ -386,7 +441,8 @@ class StreamWorker:
                         break
 
                     with self._lock:
-                        idle_for = time.monotonic() - self._last_touch
+                        now = time.monotonic()
+                        idle_for = now - self._last_touch
                         if self._active_clients == 0 and idle_for > self._idle_shutdown_seconds:
                             self._stop_event.set()
                             break
@@ -417,6 +473,15 @@ class StreamWorker:
                         self._last_result = result
 
                     rendered = render_overlay(raw.bgr, result, filter_cfg, waveform=waveform)
+                    if rendered.shape[1] > self._max_output_width:
+                        scale = self._max_output_width / float(rendered.shape[1])
+                        new_h = max(16, int(round(rendered.shape[0] * scale)))
+                        rendered = cv2.resize(
+                            rendered,
+                            (self._max_output_width, new_h),
+                            interpolation=cv2.INTER_AREA,
+                        )
+
                     ok, encoded = cv2.imencode(
                         ".jpg",
                         rendered,
@@ -429,6 +494,7 @@ class StreamWorker:
                     with self._lock:
                         self._latest_jpeg = jpeg_bytes
                         self._frame_seq += 1
+                        self._last_frame_monotonic = time.monotonic()
                         self._frame_cond.notify_all()
 
                 # Clean exit if non-looping local file ended or idle shutdown triggered.
@@ -436,10 +502,11 @@ class StreamWorker:
                     break
 
             except Exception as exc:
-                logger.warning("Stream %s error: %s", self.name, exc)
+                logger.warning("Stream %s error (%s)", self.name, type(exc).__name__)
                 with self._lock:
                     self._status = "reconnecting"
-                    self._last_error = str(exc)
+                    self._reconnects += 1
+                    self._last_error = type(exc).__name__
                 if self._stop_event.wait(backoff):
                     break
                 backoff = min(10.0, backoff * 1.8)
@@ -460,7 +527,10 @@ class StreamManager:
                 name,
                 stream_cfg,
                 jpeg_quality=app_config.server.jpeg_quality,
+                max_output_width=app_config.server.max_output_width,
                 idle_shutdown_seconds=app_config.server.idle_shutdown_seconds,
+                stall_timeout_seconds=app_config.server.stall_timeout_seconds,
+                max_clients=app_config.server.max_clients_per_stream,
             )
             for name, stream_cfg in app_config.streams.items()
         }
@@ -473,12 +543,18 @@ class StreamManager:
                 {
                     "name": name,
                     "label": cfg.label or name,
-                    "url": cfg.url,
                     "roi": cfg.roi.model_dump(),
                     "filter": cfg.filter.model_dump(),
                 }
             )
         return result
+
+    def health_snapshot(self) -> dict[str, Any]:
+        return {
+            "service": "breath-vis",
+            "status": "ok",
+            "streams": {name: worker.health_snapshot() for name, worker in self._workers.items()},
+        }
 
     def get_worker(self, name: str) -> StreamWorker | None:
         return self._workers.get(name)

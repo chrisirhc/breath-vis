@@ -4,45 +4,74 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from breath_vis.config import AppConfig, RoiConfig, StreamConfig, load_config
+from breath_vis.config import AppConfig, RoiConfig, ServerConfig, StreamConfig, load_config
 from breath_vis.server import create_app
 
 
 def _demo_config() -> AppConfig:
     return AppConfig(
+        server=ServerConfig(max_clients_per_stream=1),
         streams={
-            "synthetic": StreamConfig(
+            "camera_a": StreamConfig(
                 url="synthetic://breathing?bpm=24&fps=20&width=320&height=180",
-                label="Test Synthetic",
+                label="Camera A",
                 roi=RoiConfig(x=0.2, y=0.2, w=0.6, h=0.6),
-            )
-        }
+            ),
+            "camera_b": StreamConfig(
+                url="synthetic://breathing?bpm=28&fps=20&width=320&height=180",
+                label="Camera B",
+                roi=RoiConfig(x=0.2, y=0.2, w=0.6, h=0.6),
+            ),
+        },
     )
 
 
-def test_api_routes_snapshot_config_and_save(tmp_path: Path) -> None:
+def test_default_cameras_config_contains_both_feeds() -> None:
+    cfg = AppConfig.default_cameras()
+    assert list(cfg.streams.keys()) == ["camera_a", "camera_b"]
+    assert cfg.streams["camera_a"].url == "rtsp://example.invalid:8554/camera_a"
+    assert cfg.streams["camera_b"].url == "rtsp://example.invalid:8554/camera_b"
+
+
+def test_api_routes_feed_selector_healthz_snapshot_and_save(tmp_path: Path) -> None:
     cfg_path = tmp_path / "config.yaml"
     app = create_app(_demo_config(), config_path=cfg_path)
 
     with TestClient(app) as client:
-        # Index page loads with iOS Safari touch ROI support
+        # Index page loads with feed selector, iOS Safari touch ROI, and visibility reconnect
         resp = client.get("/")
         assert resp.status_code == 200
         assert "Breath Vis" in resp.text
+        assert 'id="feed-tabs"' in resp.text
         assert "touch-action: none;" in resp.text
         assert '"touchstart"' in resp.text
         assert "passive: false" in resp.text
+        assert "visibilitychange" in resp.text
 
-        # Stream listing works
+        # /healthz works without waking idle workers or leaking stream URLs
+        health = client.get("/healthz")
+        assert health.status_code == 200
+        h_json = health.json()
+        assert h_json["service"] == "breath-vis"
+        assert h_json["status"] == "ok"
+        assert h_json["streams"]["camera_a"]["status"] == "idle"
+        assert h_json["streams"]["camera_b"]["status"] == "idle"
+        assert "synthetic://" not in health.text
+
+        # Stream listing exposes both feeds without raw stream URLs
         resp = client.get("/api/streams")
         assert resp.status_code == 200
         payload = resp.json()
         assert payload["can_save"] is True
-        assert [s["name"] for s in payload["streams"]] == ["synthetic"]
+        assert [(s["name"], s["label"]) for s in payload["streams"]] == [
+            ("camera_a", "Camera A"),
+            ("camera_b", "Camera B"),
+        ]
+        assert "url" not in payload["streams"][0]
 
-        # Live config update via PATCH
+        # Live config update via PATCH on Camera B feed
         resp = client.patch(
-            "/api/streams/synthetic/config",
+            "/api/streams/camera_b/config",
             json={
                 "roi": {"x": 0.15, "y": 0.15, "w": 0.7, "h": 0.7},
                 "filter": {
@@ -59,25 +88,26 @@ def test_api_routes_snapshot_config_and_save(tmp_path: Path) -> None:
         assert updated["filter"]["gain"] == 32.0
         assert updated["roi"]["w"] == 0.7
 
-        # Snapshot endpoint produces a real JPEG frame
-        snap = client.get("/stream/synthetic/snapshot.jpg")
+        # Snapshot endpoint produces a real JPEG frame for Camera A
+        snap = client.get("/stream/camera_a/snapshot.jpg")
         assert snap.status_code == 200
         assert snap.headers["content-type"] == "image/jpeg"
         assert snap.content[:2] == b"\xff\xd8"  # JPEG SOI marker
 
-        # Telemetry endpoint reports streaming state
-        tel = client.get("/api/streams/synthetic/telemetry")
+        # Telemetry endpoint reports streaming state and advancing frame_seq
+        tel = client.get("/api/streams/camera_a/telemetry")
         assert tel.status_code == 200
         tel_json = tel.json()
-        assert tel_json["stream"] == "synthetic"
+        assert tel_json["stream"] == "camera_a"
         assert tel_json["frame_size"] == [320, 180]
+        assert tel_json["frame_seq"] >= 1
 
-        # Save YAML round-trips cleanly
+        # Atomic save YAML round-trips cleanly
         save_resp = client.post("/api/config/save")
         assert save_resp.status_code == 200
         reloaded = load_config(cfg_path)
-        assert reloaded.streams["synthetic"].filter.display_mode == "amplified"
-        assert reloaded.streams["synthetic"].filter.gain == 32.0
+        assert reloaded.streams["camera_b"].filter.display_mode == "amplified"
+        assert reloaded.streams["camera_b"].filter.gain == 32.0
 
         # Unknown stream returns 404
         assert client.get("/api/streams/missing/config").status_code == 404

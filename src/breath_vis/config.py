@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 from typing import Literal
 
@@ -84,7 +86,10 @@ class ServerConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = Field(default=8092, ge=1, le=65535)
     jpeg_quality: int = Field(default=80, ge=30, le=98)
+    max_output_width: int = Field(default=1280, ge=320, le=1920)
     idle_shutdown_seconds: float = Field(default=30.0, ge=2.0, le=3600.0)
+    stall_timeout_seconds: float = Field(default=8.0, ge=2.0, le=60.0)
+    max_clients_per_stream: int = Field(default=8, ge=1, le=32)
 
 
 class AppConfig(BaseModel):
@@ -105,6 +110,23 @@ class AppConfig(BaseModel):
             }
         )
 
+    @classmethod
+    def default_cameras(cls, nas_ip: str = "example.invalid") -> AppConfig:
+        return cls(
+            streams={
+                "camera_a": StreamConfig(
+                    url=f"rtsp://{nas_ip}:8554/camera_a",
+                    label="Camera A",
+                    roi=RoiConfig(x=0.25, y=0.20, w=0.50, h=0.60),
+                ),
+                "camera_b": StreamConfig(
+                    url=f"rtsp://{nas_ip}:8554/camera_b",
+                    label="Camera B",
+                    roi=RoiConfig(x=0.25, y=0.20, w=0.50, h=0.60),
+                ),
+            }
+        )
+
 
 def load_config(path: Path | None) -> AppConfig:
     """Load YAML configuration from disk, or return the built-in synthetic demo config."""
@@ -115,7 +137,21 @@ def load_config(path: Path | None) -> AppConfig:
 
 
 def save_config(config: AppConfig, path: Path) -> None:
-    """Persist configuration to YAML."""
+    """Atomically persist configuration to YAML without truncating on crash."""
     payload = config.model_dump(mode="json")
+    rendered = yaml.safe_dump(payload, sort_keys=False)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    existing_mode = path.stat().st_mode & 0o777 if path.exists() else 0o600
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(rendered)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, existing_mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise

@@ -3,15 +3,15 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
 
 from fastapi import FastAPI, HTTPException, Response
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
 from .config import AppConfig, StreamUpdate
-from .ingest import StreamManager
+from .ingest import StreamManager, TooManyViewersError
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
+_NO_STORE = {"Cache-Control": "no-store"}
 
 
 def create_app(
@@ -39,73 +39,90 @@ def create_app(
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
         html = (_STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        return HTMLResponse(content=html)
+        return HTMLResponse(content=html, headers=_NO_STORE)
+
+    @app.get("/healthz")
+    def healthz() -> JSONResponse:
+        return JSONResponse(content=manager.health_snapshot(), headers=_NO_STORE)
 
     @app.get("/api/streams")
-    def list_streams() -> dict[str, Any]:
-        return {
-            "can_save": manager.config_path is not None,
-            "streams": manager.list_streams(),
-        }
+    def list_streams() -> JSONResponse:
+        return JSONResponse(
+            content={
+                "can_save": manager.config_path is not None,
+                "streams": manager.list_streams(),
+            },
+            headers=_NO_STORE,
+        )
 
     @app.get("/api/streams/{name}/config")
-    def get_stream_config(name: str) -> dict[str, Any]:
+    def get_stream_config(name: str) -> JSONResponse:
         worker = manager.get_worker(name)
         if worker is None:
             raise HTTPException(status_code=404, detail=f"Unknown stream: {name}")
         cfg = worker.config
-        return {
-            "name": name,
-            "label": cfg.label or name,
-            "roi": cfg.roi.model_dump(),
-            "filter": cfg.filter.model_dump(),
-        }
+        return JSONResponse(
+            content={
+                "name": name,
+                "label": cfg.label or name,
+                "roi": cfg.roi.model_dump(),
+                "filter": cfg.filter.model_dump(),
+            },
+            headers=_NO_STORE,
+        )
 
     @app.patch("/api/streams/{name}/config")
-    def update_stream_config(name: str, patch: StreamUpdate) -> dict[str, Any]:
+    def update_stream_config(name: str, patch: StreamUpdate) -> JSONResponse:
         worker = manager.get_worker(name)
         if worker is None:
             raise HTTPException(status_code=404, detail=f"Unknown stream: {name}")
         cfg = worker.update_config(roi=patch.roi, filter_cfg=patch.filter)
-        return {
-            "name": name,
-            "label": cfg.label or name,
-            "roi": cfg.roi.model_dump(),
-            "filter": cfg.filter.model_dump(),
-        }
+        return JSONResponse(
+            content={
+                "name": name,
+                "label": cfg.label or name,
+                "roi": cfg.roi.model_dump(),
+                "filter": cfg.filter.model_dump(),
+            },
+            headers=_NO_STORE,
+        )
 
     @app.post("/api/streams/{name}/reset")
-    def reset_stream_filter(name: str) -> dict[str, str]:
+    def reset_stream_filter(name: str) -> JSONResponse:
         worker = manager.get_worker(name)
         if worker is None:
             raise HTTPException(status_code=404, detail=f"Unknown stream: {name}")
         worker.reset_filter()
-        return {"status": "reset", "stream": name}
+        return JSONResponse(content={"status": "reset", "stream": name}, headers=_NO_STORE)
 
     @app.get("/api/streams/{name}/telemetry")
-    def get_telemetry(name: str) -> dict[str, Any]:
+    def get_telemetry(name: str) -> JSONResponse:
         worker = manager.get_worker(name)
         if worker is None:
             raise HTTPException(status_code=404, detail=f"Unknown stream: {name}")
-        return worker.get_telemetry()
+        return JSONResponse(content=worker.get_telemetry(), headers=_NO_STORE)
 
     @app.post("/api/config/save")
-    def persist_config() -> dict[str, str]:
+    def persist_config() -> JSONResponse:
         try:
             saved = manager.save()
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"status": "saved", "path": str(saved)}
+        return JSONResponse(content={"status": "saved", "path": str(saved)}, headers=_NO_STORE)
 
     @app.get("/stream/{name}.mjpg")
     def stream_mjpeg(name: str) -> StreamingResponse:
         worker = manager.get_worker(name)
         if worker is None:
             raise HTTPException(status_code=404, detail=f"Unknown stream: {name}")
+        try:
+            worker.reserve_viewer()
+        except TooManyViewersError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         return StreamingResponse(
-            worker.iter_mjpeg(),
+            worker.iter_mjpeg(already_reserved=True),
             media_type="multipart/x-mixed-replace; boundary=frame",
-            headers={"Cache-Control": "no-store"},
+            headers=_NO_STORE,
         )
 
     @app.get("/stream/{name}/snapshot.jpg")
@@ -116,6 +133,6 @@ def create_app(
         jpeg = worker.get_snapshot(timeout=5.0)
         if jpeg is None:
             raise HTTPException(status_code=503, detail="No frame available yet")
-        return Response(content=jpeg, media_type="image/jpeg")
+        return Response(content=jpeg, media_type="image/jpeg", headers=_NO_STORE)
 
     return app

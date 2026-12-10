@@ -2,7 +2,9 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>Breath Vis</title>
   <style>
     :root {
@@ -24,21 +26,23 @@
       min-height: 100vh;
       display: flex;
       flex-direction: column;
+      padding-bottom: env(safe-area-inset-bottom, 0px);
     }
     header {
       display: flex;
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      padding: 10px 16px;
+      gap: 10px 12px;
+      padding: calc(10px + env(safe-area-inset-top, 0px)) 16px 10px;
       background: var(--panel);
       border-bottom: 1px solid var(--border);
     }
     .brand {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
-      gap: 12px;
+      gap: 8px 12px;
     }
     .brand h1 {
       margin: 0;
@@ -60,6 +64,29 @@
       align-items: center;
       gap: 8px;
     }
+    .feed-tabs {
+      display: inline-flex;
+      background: #0d1118;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .feed-tab {
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: 6px;
+      color: var(--muted);
+      padding: 6px 12px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .feed-tab.active {
+      background: rgba(56, 217, 192, 0.16);
+      border-color: rgba(56, 217, 192, 0.5);
+      color: var(--teal);
+    }
     select, button {
       background: #1b2230;
       color: var(--text);
@@ -74,6 +101,10 @@
       border-color: rgba(56, 217, 192, 0.45);
       color: var(--teal);
     }
+    button.dirty {
+      border-color: rgba(245, 158, 45, 0.7);
+      color: var(--amber);
+    }
     .pill {
       font-size: 12px;
       padding: 4px 9px;
@@ -85,6 +116,10 @@
     .pill.live { color: var(--teal); border-color: rgba(56, 217, 192, 0.4); }
     .pill.warn { color: var(--amber); border-color: rgba(245, 158, 45, 0.5); }
 
+    .mobile-controls-toggle {
+      display: none;
+    }
+
     main {
       flex: 1;
       display: grid;
@@ -94,6 +129,8 @@
     }
     @media (max-width: 960px) {
       main { grid-template-columns: 1fr; }
+      .mobile-controls-toggle { display: inline-block; }
+      aside.mobile-collapsed { display: none; }
     }
 
     .stage-col {
@@ -111,7 +148,7 @@
       display: flex;
       align-items: center;
       justify-content: center;
-      min-height: 280px;
+      min-height: 220px;
     }
     .video-wrap {
       position: relative;
@@ -267,9 +304,11 @@
       <span class="disclaimer">Visual aid only &middot; not a medical monitor</span>
     </div>
     <div class="header-controls">
-      <select id="stream-select"></select>
+      <div id="feed-tabs" class="feed-tabs" role="tablist" aria-label="Camera feed"></div>
+      <select id="stream-select" aria-label="Camera feed" hidden></select>
       <span id="status-pill" class="pill">connecting</span>
       <span id="fps-pill" class="pill">-- fps</span>
+      <button id="btn-toggle-controls" type="button" class="mobile-controls-toggle">Tune</button>
       <button id="btn-reset-filter" type="button">Reset Filter</button>
       <button id="btn-save" type="button" class="primary" hidden>Save YAML</button>
     </div>
@@ -300,7 +339,7 @@
       </div>
     </div>
 
-    <aside>
+    <aside id="controls-panel" class="mobile-collapsed">
       <div>
         <div class="section-title">Overlay Mode</div>
         <div class="mode-group">
@@ -369,27 +408,34 @@
   </main>
 
   <script>
+    const STORAGE_KEY = "breath_vis_selected_stream";
     const state = {
       streams: [],
       current: null,
       roi: { x: 0.25, y: 0.20, w: 0.50, h: 0.60 },
       filter: {},
       canSave: false,
+      dirty: false,
       dragStart: null,
       dragRect: null,
       dragSource: null,
       activePointerId: null,
       activeTouchId: null,
       patchTimer: null,
+      lastImgRefreshMs: 0,
+      lastFrameSeq: -1,
+      stalePolls: 0,
     };
 
     const $ = (id) => document.getElementById(id);
+    const feedTabs = $("feed-tabs");
     const streamSelect = $("stream-select");
     const streamImg = $("stream-img");
     const roiCanvas = $("roi-canvas");
     const roiCtx = roiCanvas.getContext("2d");
     const waveCanvas = $("wave-canvas");
     const waveCtx = waveCanvas.getContext("2d");
+    const controlsPanel = $("controls-panel");
 
     const SLIDERS = [
       "gain",
@@ -402,35 +448,101 @@
       "gross_motion_threshold",
     ];
 
+    function setDirty(isDirty) {
+      state.dirty = isDirty;
+      const btn = $("btn-save");
+      if (!state.canSave) return;
+      btn.classList.toggle("dirty", isDirty);
+      btn.textContent = isDirty ? "Save*" : "Save YAML";
+    }
+
+    function renderFeedSelector() {
+      const useTabs = state.streams.length <= 3;
+      feedTabs.hidden = !useTabs;
+      streamSelect.hidden = useTabs;
+
+      feedTabs.innerHTML = "";
+      streamSelect.innerHTML = "";
+      for (const s of state.streams) {
+        const label = s.label || s.name;
+        const opt = document.createElement("option");
+        opt.value = s.name;
+        opt.textContent = label;
+        streamSelect.appendChild(opt);
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "feed-tab";
+        btn.dataset.stream = s.name;
+        btn.setAttribute("role", "tab");
+        btn.textContent = label;
+        btn.addEventListener("click", () => selectStream(s.name));
+        feedTabs.appendChild(btn);
+      }
+      syncFeedSelector();
+    }
+
+    function syncFeedSelector() {
+      streamSelect.value = state.current || "";
+      for (const btn of feedTabs.querySelectorAll(".feed-tab")) {
+        const active = btn.dataset.stream === state.current;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      }
+    }
+
+    function refreshStreamImage() {
+      if (!state.current) return;
+      state.lastImgRefreshMs = Date.now();
+      state.stalePolls = 0;
+      streamImg.src = `/stream/${encodeURIComponent(state.current)}.mjpg?t=${state.lastImgRefreshMs}`;
+    }
+
     async function init() {
-      const resp = await fetch("/api/streams");
+      const resp = await fetch("/api/streams", { cache: "no-store" });
+      if (resp.status === 401 || resp.status === 403) {
+        window.location.reload();
+        return;
+      }
       const data = await resp.json();
       state.streams = data.streams || [];
       state.canSave = Boolean(data.can_save);
       $("btn-save").hidden = !state.canSave;
 
-      streamSelect.innerHTML = "";
-      for (const s of state.streams) {
-        const opt = document.createElement("option");
-        opt.value = s.name;
-        opt.textContent = s.label || s.name;
-        streamSelect.appendChild(opt);
+      renderFeedSelector();
+
+      const params = new URLSearchParams(window.location.search);
+      const queryStream = params.get("stream");
+      const savedStream = (() => {
+        try { return localStorage.getItem(STORAGE_KEY); } catch (_) { return null; }
+      })();
+      const names = new Set(state.streams.map((s) => s.name));
+      const initial =
+        (queryStream && names.has(queryStream) && queryStream) ||
+        (savedStream && names.has(savedStream) && savedStream) ||
+        (state.streams[0] && state.streams[0].name);
+
+      if (initial) {
+        await selectStream(initial);
       }
-      if (state.streams.length > 0) {
-        selectStream(state.streams[0].name);
-      }
-      setInterval(pollTelemetry, 220);
+      setInterval(pollTelemetry, 250);
     }
 
     async function selectStream(name) {
+      if (!name) return;
       state.current = name;
-      streamSelect.value = name;
-      streamImg.src = `/stream/${encodeURIComponent(name)}.mjpg?t=${Date.now()}`;
-      const resp = await fetch(`/api/streams/${encodeURIComponent(name)}/config`);
+      state.lastFrameSeq = -1;
+      state.stalePolls = 0;
+      syncFeedSelector();
+      try { localStorage.setItem(STORAGE_KEY, name); } catch (_) {}
+      refreshStreamImage();
+      const resp = await fetch(`/api/streams/${encodeURIComponent(name)}/config`, { cache: "no-store" });
+      if (!resp.ok) return;
       const cfg = await resp.json();
       state.roi = cfg.roi;
       state.filter = cfg.filter;
       syncControls();
+      pollTelemetry();
     }
 
     function syncControls() {
@@ -452,6 +564,7 @@
 
     function schedulePatch(includeRoi = false) {
       if (!state.current) return;
+      setDirty(true);
       clearTimeout(state.patchTimer);
       state.patchTimer = setTimeout(async () => {
         const payload = { filter: state.filter };
@@ -505,6 +618,11 @@
 
     streamSelect.addEventListener("change", () => selectStream(streamSelect.value));
 
+    $("btn-toggle-controls").addEventListener("click", () => {
+      const collapsed = controlsPanel.classList.toggle("mobile-collapsed");
+      $("btn-toggle-controls").textContent = collapsed ? "Tune" : "Hide Tune";
+    });
+
     $("btn-reset-filter").addEventListener("click", async () => {
       if (!state.current) return;
       await fetch(`/api/streams/${encodeURIComponent(state.current)}/reset`, { method: "POST" });
@@ -513,8 +631,14 @@
     $("btn-save").addEventListener("click", async () => {
       const resp = await fetch("/api/config/save", { method: "POST" });
       const btn = $("btn-save");
-      btn.textContent = resp.ok ? "Saved" : "Save Failed";
-      setTimeout(() => { btn.textContent = "Save YAML"; }, 1400);
+      if (resp.ok) {
+        setDirty(false);
+        btn.textContent = "Saved";
+        setTimeout(() => { if (!state.dirty) btn.textContent = "Save YAML"; }, 1400);
+      } else {
+        btn.textContent = "Save Failed";
+        setTimeout(() => setDirty(state.dirty), 1600);
+      }
     });
 
     $("btn-full-roi").addEventListener("click", () => {
@@ -524,6 +648,21 @@
     $("btn-center-roi").addEventListener("click", () => {
       state.roi = { x: 0.25, y: 0.20, w: 0.50, h: 0.60 };
       schedulePatch(true);
+    });
+
+    // Auto-recover MJPEG stream when returning to iOS Safari tab or on transient error.
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && state.current) {
+        refreshStreamImage();
+      }
+    });
+    streamImg.addEventListener("error", () => {
+      if (!state.current) return;
+      if (Date.now() - state.lastImgRefreshMs > 2500) {
+        setTimeout(() => {
+          if (document.visibilityState === "visible") refreshStreamImage();
+        }, 1500);
+      }
     });
 
     // Interactive click-and-drag + iOS Safari touch-drag ROI selector over video canvas.
@@ -613,7 +752,6 @@
     // without Safari hijacking the drag into page scrolling or image callout selection.
     roiCanvas.addEventListener("touchstart", (evt) => {
       if (evt.touches.length !== 1) {
-        // Let multi-touch (e.g. pinch-zoom) cancel any active single-finger drag.
         if (state.dragSource === "touch") finishRoiDrag(false);
         return;
       }
@@ -661,9 +799,7 @@
       state.activePointerId = evt.pointerId;
       try {
         roiCanvas.setPointerCapture(evt.pointerId);
-      } catch (_) {
-        // Some browsers reject capture on synthetic or transient pointers.
-      }
+      } catch (_) {}
       startRoiDrag("pointer", evt.clientX, evt.clientY);
     });
 
@@ -684,9 +820,16 @@
     });
 
     async function pollTelemetry() {
-      if (!state.current) return;
+      if (!state.current || document.visibilityState === "hidden") return;
       try {
-        const resp = await fetch(`/api/streams/${encodeURIComponent(state.current)}/telemetry`);
+        const resp = await fetch(
+          `/api/streams/${encodeURIComponent(state.current)}/telemetry`,
+          { cache: "no-store" }
+        );
+        if (resp.status === 401 || resp.status === 403) {
+          window.location.reload();
+          return;
+        }
         if (!resp.ok) return;
         const t = await resp.json();
 
@@ -704,6 +847,19 @@
           $("bpm-conf").textContent = "listening...";
         }
 
+        // If backend frames are advancing after a reconnect but img hasn't loaded yet, nudge it.
+        if (t.frame_seq !== state.lastFrameSeq) {
+          state.lastFrameSeq = t.frame_seq;
+          state.stalePolls = 0;
+          if (!streamImg.complete || streamImg.naturalWidth === 0) {
+            if (Date.now() - state.lastImgRefreshMs > 3000) {
+              refreshStreamImage();
+            }
+          }
+        } else if (t.status === "streaming") {
+          state.stalePolls += 1;
+        }
+
         drawWaveform(t.waveform || []);
       } catch (_) {
         // Ignore transient polling failures during restart.
@@ -715,7 +871,6 @@
       const h = waveCanvas.height;
       waveCtx.clearRect(0, 0, w, h);
 
-      // Centerline
       waveCtx.strokeStyle = "#1f2735";
       waveCtx.lineWidth = 1;
       waveCtx.beginPath();
