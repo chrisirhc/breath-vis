@@ -158,3 +158,34 @@ def test_out_of_band_frequencies_are_attenuated() -> None:
     in_band = run_freq(0.45)
     very_slow = run_freq(0.02)
     assert in_band > very_slow * 2.5
+
+
+def test_empty_crib_noise_and_slow_drift_report_no_bpm() -> None:
+    """Empty crib with sensor noise and 0.12 Hz room exposure drift must not hallucinate BPM."""
+    rng = np.random.default_rng(99)
+    base = np.full((240, 320), 115.0, dtype=np.float32)
+    yy, xx = np.mgrid[0:240, 0:320].astype(np.float32)
+    # Non-uniform slow daylight/curtain gradient at 0.12 Hz (below low_hz=0.20 Hz)
+    gradient = (xx / 320.0 - 0.5) * 4.0
+
+    proc = EulerianLumaProcessor(
+        roi=RoiConfig(x=0.25, y=0.20, w=0.50, h=0.60),
+        config=FilterConfig(
+            pyramid_level=1,
+            low_hz=0.20,
+            high_hz=0.75,
+            noise_floor=0.08,
+        ),
+    )
+
+    false_bpms: list[float] = []
+    for i in range(180):
+        t = i / 10.0
+        slow_drift = gradient * math.sin(2.0 * math.pi * 0.12 * t)
+        noise = rng.normal(0.0, 1.4, size=base.shape).astype(np.float32)
+        frame = np.clip(base + slow_drift + noise, 0, 255).astype(np.uint8)
+        res = proc.process(frame, t)
+        if res.bpm is not None:
+            false_bpms.append(res.bpm)
+
+    assert false_bpms == []

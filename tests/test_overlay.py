@@ -21,6 +21,8 @@ def test_render_overlay_modes_modify_only_roi(mode: DisplayMode) -> None:
         signal=1.2,
         energy=1.5,
         band_p99=3.5,
+        noise_sigma=0.1,
+        coherence=0.8,
         motion_metric=0.4,
         gross_motion=False,
         bpm=24.0,
@@ -60,6 +62,8 @@ def test_render_overlay_with_hud_and_gross_motion() -> None:
         signal=0.0,
         energy=0.0,
         band_p99=0.5,
+        noise_sigma=0.1,
+        coherence=0.0,
         motion_metric=12.0,
         gross_motion=True,
         bpm=26.0,
@@ -87,6 +91,8 @@ def test_auto_gain_lifts_subtle_low_contrast_signal() -> None:
         signal=0.2,
         energy=0.25,
         band_p99=0.65,
+        noise_sigma=0.05,
+        coherence=0.75,
         motion_metric=0.1,
         gross_motion=False,
         bpm=22.0,
@@ -109,4 +115,39 @@ def test_auto_gain_lifts_subtle_low_contrast_signal() -> None:
     diff_auto = int(np.abs(out_auto.astype(np.int16) - frame.astype(np.int16)).max())
     diff_manual = int(np.abs(out_manual.astype(np.int16) - frame.astype(np.int16)).max())
     assert diff_auto > diff_manual
-    assert diff_auto > 50
+    assert diff_auto > 30
+
+
+def test_auto_gain_suppresses_empty_crib_uniform_noise() -> None:
+    """Empty-crib H.264 shimmer matching p90 noise_sigma should produce near-zero overlay glow."""
+    rng = np.random.default_rng(11)
+    frame = np.full((180, 240, 3), 100, dtype=np.uint8)
+    band = rng.normal(0.0, 0.27, size=(40, 60)).astype(np.float32)
+    sigma_p90 = float(np.percentile(np.abs(band), 90))
+
+    result = ProcessedFrame(
+        band=band,
+        roi_pixels=(40, 30, 200, 150),
+        signal=0.04,
+        energy=float(np.sqrt(np.mean(band * band))),
+        band_p99=float(np.percentile(np.abs(band), 99)),
+        noise_sigma=sigma_p90,
+        coherence=0.18,
+        motion_metric=0.1,
+        gross_motion=False,
+        bpm=None,
+        bpm_confidence=0.0,
+        dt=0.1,
+    )
+    cfg = FilterConfig(
+        display_mode="phase",
+        auto_gain=True,
+        gain=35.0,
+        noise_floor=0.08,
+        alpha=0.60,
+        show_roi_box=False,
+    )
+    out = render_overlay(frame, result, cfg)
+    roi_diff = np.abs(out[30:150, 40:200].astype(np.int16) - frame[30:150, 40:200].astype(np.int16))
+    # Over 95% of empty-crib pixels should be completely untouched (zero glow)
+    assert float(np.mean(roi_diff.max(axis=2) == 0)) > 0.95

@@ -14,6 +14,7 @@ from .config import FilterConfig, RoiConfig
 class TelemetryPoint:
     timestamp: float
     signal: float
+    energy: float
 
 
 @dataclass(slots=True)
@@ -25,6 +26,8 @@ class ProcessedFrame:
     signal: float  # sign-aligned respiratory waveform sample (luma units)
     energy: float  # RMS band energy inside ROI
     band_p99: float  # Smoothed 99th-percentile |band| inside ROI for auto-gain
+    noise_sigma: float  # Adaptive background noise floor estimate (MAD)
+    coherence: float  # Spatial coherence ratio (sig_rms / energy) in [0, 1]
     motion_metric: float  # 90th-percentile frame-to-frame step inside ROI
     gross_motion: bool  # True when gross motion gate is suppressing output
     bpm: float | None  # Experimental spectral-peak BPM inside [low_hz, high_hz]
@@ -57,6 +60,7 @@ class EulerianLumaProcessor:
 
         self._ema_low: np.ndarray | None = None
         self._ema_high: np.ndarray | None = None
+        self._ema_hp2: np.ndarray | None = None
         self._prev: np.ndarray | None = None
         self._weights: np.ndarray | None = None
         self._last_ts: float | None = None
@@ -64,13 +68,16 @@ class EulerianLumaProcessor:
         self._history: deque[TelemetryPoint] = deque()
         self._bpm: float | None = None
         self._bpm_confidence: float = 0.0
+        self._coherence: float = 0.0
         self._band_p99_ema: float = 0.6
+        self._noise_sigma_ema: float = 0.0
         self._frame_count: int = 0
 
     def reset(self) -> None:
         """Clear filter states and waveform history."""
         self._ema_low = None
         self._ema_high = None
+        self._ema_hp2 = None
         self._prev = None
         self._weights = None
         self._last_ts = None
@@ -78,7 +85,9 @@ class EulerianLumaProcessor:
         self._history.clear()
         self._bpm = None
         self._bpm_confidence = 0.0
+        self._coherence = 0.0
         self._band_p99_ema = 0.6
+        self._noise_sigma_ema = 0.0
         self._frame_count = 0
 
     def update_config(
@@ -133,6 +142,7 @@ class EulerianLumaProcessor:
         if (
             self._ema_low is None
             or self._ema_high is None
+            or self._ema_hp2 is None
             or self._prev is None
             or self._ema_low.shape != centered.shape
             or self._last_ts is None
@@ -141,10 +151,12 @@ class EulerianLumaProcessor:
         ):
             self._ema_low = centered.copy()
             self._ema_high = centered.copy()
+            self._ema_hp2 = np.zeros_like(centered, dtype=np.float32)
             self._prev = centered.copy()
             self._weights = None
             self._last_ts = timestamp_s
             self._gross_hold_s = 0.0
+            self._noise_sigma_ema = 0.0
             zeros = np.zeros_like(centered, dtype=np.float32)
             return ProcessedFrame(
                 band=zeros,
@@ -152,6 +164,8 @@ class EulerianLumaProcessor:
                 signal=0.0,
                 energy=0.0,
                 band_p99=self._band_p99_ema,
+                noise_sigma=0.0,
+                coherence=0.0,
                 motion_metric=0.0,
                 gross_motion=False,
                 bpm=self._bpm,
@@ -181,6 +195,7 @@ class EulerianLumaProcessor:
             fast_alpha = 0.65
             self._ema_low += fast_alpha * (centered - self._ema_low)
             self._ema_high += fast_alpha * (centered - self._ema_high)
+            self._ema_hp2 *= 0.2
             band = np.zeros_like(centered, dtype=np.float32)
         elif self._gross_hold_s > 0.0:
             gross_motion = True
@@ -188,13 +203,17 @@ class EulerianLumaProcessor:
             settle_alpha = 0.45
             self._ema_low += settle_alpha * (centered - self._ema_low)
             self._ema_high += settle_alpha * (centered - self._ema_high)
+            self._ema_hp2 *= 0.4
             band = np.zeros_like(centered, dtype=np.float32)
         else:
             a_low = 1.0 - math.exp(-2.0 * math.pi * self.config.low_hz * dt)
             a_high = 1.0 - math.exp(-2.0 * math.pi * self.config.high_hz * dt)
             self._ema_low += a_low * (centered - self._ema_low)
             self._ema_high += a_high * (centered - self._ema_high)
-            band = (self._ema_high - self._ema_low).astype(np.float32, copy=False)
+            raw_band = (self._ema_high - self._ema_low).astype(np.float32, copy=False)
+            # Second-stage high-pass (-12 dB/oct) suppresses slow room/exposure 1/f drift.
+            self._ema_hp2 += a_low * (raw_band - self._ema_hp2)
+            band = (raw_band - self._ema_hp2).astype(np.float32, copy=False)
 
             ksize = self.config.spatial_blur_ksize
             if ksize >= 3:
@@ -204,22 +223,33 @@ class EulerianLumaProcessor:
 
         energy = float(np.sqrt(np.mean(band * band)))
         if not gross_motion and band.size > 0:
-            raw_p99 = float(np.percentile(np.abs(band), 99))
-            # Track a smooth envelope of active band amplitude so auto-gain does not
-            # pump up and down within a single breath cycle.
+            abs_band = np.abs(band)
+            raw_p99 = float(np.percentile(abs_band, 99))
             p99_alpha = 0.12 if raw_p99 > self._band_p99_ema else 0.03
             self._band_p99_ema = (1.0 - p99_alpha) * self._band_p99_ema + p99_alpha * raw_p99
 
+            # Asymmetric 90th-percentile noise-floor tracker: handles H.264 skip-block
+            # streams (where median is ~0 even when textured macroblocks shimmer) while
+            # dropping quickly during breath zero-crossings on a tight torso ROI.
+            raw_sigma = float(np.percentile(abs_band, 90))
+            if self._noise_sigma_ema <= 0.0:
+                self._noise_sigma_ema = raw_sigma
+            else:
+                sigma_alpha = 0.03 if raw_sigma > self._noise_sigma_ema else 0.15
+                self._noise_sigma_ema = (
+                    (1.0 - sigma_alpha) * self._noise_sigma_ema + sigma_alpha * raw_sigma
+                )
+
         signal = self._extract_signed_signal(band, energy, gross_motion=gross_motion)
 
-        self._history.append(TelemetryPoint(timestamp=timestamp_s, signal=signal))
+        self._history.append(TelemetryPoint(timestamp=timestamp_s, signal=signal, energy=energy))
         cutoff_t = timestamp_s - self.history_seconds
         while self._history and self._history[0].timestamp < cutoff_t:
             self._history.popleft()
 
         # Recompute rough spectral BPM roughly every 5 frames (~2 Hz at 10 fps).
         if self._frame_count % 5 == 0:
-            self._bpm, self._bpm_confidence = self._estimate_bpm()
+            self._bpm, self._bpm_confidence, self._coherence = self._estimate_bpm()
 
         return ProcessedFrame(
             band=band,
@@ -227,6 +257,8 @@ class EulerianLumaProcessor:
             signal=signal,
             energy=energy,
             band_p99=self._band_p99_ema,
+            noise_sigma=self._noise_sigma_ema,
+            coherence=self._coherence,
             motion_metric=motion_metric,
             gross_motion=gross_motion,
             bpm=self._bpm,
@@ -276,59 +308,86 @@ class EulerianLumaProcessor:
 
         return float(proj / math.sqrt(flat.size))
 
-    def _estimate_bpm(self) -> tuple[float | None, float]:
-        if len(self._history) < 30:
-            return None, 0.0
+    def _estimate_bpm(self) -> tuple[float | None, float, float]:
+        if len(self._history) < 40:
+            return None, 0.0, 0.0
 
         times = np.array([p.timestamp for p in self._history], dtype=np.float64)
         vals = np.array([p.signal for p in self._history], dtype=np.float64)
+        energies = np.array([p.energy for p in self._history], dtype=np.float64)
         span = float(times[-1] - times[0])
-        if span < 6.0:
-            return None, 0.0
+        if span < 8.0:
+            return None, 0.0, 0.0
 
         # Resample onto a uniform 10 Hz grid so variable-fps drops don't warp frequencies.
         fs = 10.0
         n_samples = int(round(span * fs))
-        if n_samples < 40:
-            return None, 0.0
+        if n_samples < 60:
+            return None, 0.0, 0.0
 
         uniform_t = np.linspace(times[0], times[-1], n_samples)
         resampled = np.interp(uniform_t, times, vals)
         resampled -= np.mean(resampled)
 
         rms = float(np.sqrt(np.mean(resampled * resampled)))
-        if rms < max(0.02, self.config.noise_floor * 0.1):
-            return None, 0.0
+        mean_energy = float(np.mean(energies))
+        coherence = round(float(np.clip(rms / (mean_energy + 1e-6), 0.0, 1.0)), 3)
+
+        # Empty-crib noise has both very low coherent amplitude and low spatial coherence.
+        min_rms = max(0.10, 0.35 * self._noise_sigma_ema)
+        if rms < min_rms or coherence < 0.35:
+            return None, 0.0, coherence
 
         window = np.hanning(n_samples)
         spectrum = np.abs(np.fft.rfft(resampled * window)) ** 2
         freqs = np.fft.rfftfreq(n_samples, d=1.0 / fs)
 
-        mask = (freqs >= self.config.low_hz) & (freqs <= self.config.high_hz)
-        if not np.any(mask):
-            return None, 0.0
+        band_indices = np.where((freqs >= self.config.low_hz) & (freqs <= self.config.high_hz))[0]
+        if band_indices.size < 3:
+            return None, 0.0, coherence
 
-        band_freqs = freqs[mask]
-        band_power = spectrum[mask]
-        peak_idx = int(np.argmax(band_power))
-        peak_power = float(band_power[peak_idx])
-        mean_power = float(np.mean(band_power))
+        peak_local = int(np.argmax(spectrum[band_indices]))
+        peak_idx = int(band_indices[peak_local])
+        peak_power = float(spectrum[peak_idx])
 
-        snr = peak_power / (mean_power + 1e-12)
-        if snr < 3.0:
-            return None, 0.0
+        # Require a true interior local maximum in the full spectrum so 1/f slow room
+        # drift sitting on the left cutoff boundary is never mistaken for breathing.
+        if peak_idx <= 0 or peak_idx >= len(spectrum) - 1:
+            return None, 0.0, coherence
+        if not (
+            spectrum[peak_idx] > spectrum[peak_idx - 1]
+            and spectrum[peak_idx] > spectrum[peak_idx + 1]
+        ):
+            return None, 0.0, coherence
+
+        # Reject if sub-band slow drift (< low_hz) dominates the candidate peak.
+        sub_mask = (freqs >= 0.04) & (freqs < self.config.low_hz)
+        if np.any(sub_mask) and float(np.max(spectrum[sub_mask])) > 0.85 * peak_power:
+            return None, 0.0, coherence
+
+        # Measure narrowband prominence against median broadband power (excluding main lobe).
+        broad_mask = (freqs >= 0.10) & (freqs <= 2.50)
+        broad_mask[max(0, peak_idx - 1) : min(len(broad_mask), peak_idx + 2)] = False
+        if not np.any(broad_mask):
+            return None, 0.0, coherence
+
+        noise_floor_power = float(np.median(spectrum[broad_mask]))
+        snr_broad = peak_power / (noise_floor_power + 1e-12)
+        band_fraction = peak_power / (float(np.sum(spectrum[band_indices])) + 1e-12)
+
+        if snr_broad < 10.0 or band_fraction < 0.28:
+            return None, 0.0, coherence
 
         # Parabolic interpolation around peak bin for smoother BPM readout.
-        peak_freq = float(band_freqs[peak_idx])
-        if 0 < peak_idx < len(band_power) - 1:
-            p0 = math.log(band_power[peak_idx - 1] + 1e-12)
-            p1 = math.log(band_power[peak_idx] + 1e-12)
-            p2 = math.log(band_power[peak_idx + 1] + 1e-12)
-            denom = p0 - 2.0 * p1 + p2
-            if abs(denom) > 1e-9:
-                delta = float(np.clip(0.5 * (p0 - p2) / denom, -0.5, 0.5))
-                df = float(band_freqs[1] - band_freqs[0])
-                peak_freq += delta * df
+        peak_freq = float(freqs[peak_idx])
+        p0 = math.log(spectrum[peak_idx - 1] + 1e-12)
+        p1 = math.log(spectrum[peak_idx] + 1e-12)
+        p2 = math.log(spectrum[peak_idx + 1] + 1e-12)
+        denom = p0 - 2.0 * p1 + p2
+        if abs(denom) > 1e-9:
+            delta = float(np.clip(0.5 * (p0 - p2) / denom, -0.5, 0.5))
+            df = float(freqs[1] - freqs[0])
+            peak_freq += delta * df
 
-        confidence = float(np.clip((snr - 2.5) / 6.0, 0.0, 1.0))
-        return round(peak_freq * 60.0, 1), round(confidence, 2)
+        confidence = float(np.clip((snr_broad - 8.0) / 25.0, 0.0, 1.0))
+        return round(peak_freq * 60.0, 1), round(confidence, 2), coherence
