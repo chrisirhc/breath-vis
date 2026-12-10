@@ -32,18 +32,25 @@ def render_overlay(
             interpolation=cv2.INTER_LINEAR,
         )
 
-        # Deadzone suppression removes low-level IR noise floor before nonlinear gain.
+        # Deadzone suppression removes low-level IR/H.264 noise floor before nonlinear gain.
+        # In auto_gain mode, also adapt the deadzone to the camera's live p90 background
+        # noise floor (3.0 * noise_sigma) so an empty H.264 crib stays clean instead of glowing.
+        effective_floor = (
+            max(config.noise_floor, 3.0 * result.noise_sigma)
+            if config.auto_gain
+            else config.noise_floor
+        )
         mag = np.abs(band_up)
-        effective = np.maximum(0.0, mag - config.noise_floor)
+        effective = np.maximum(0.0, mag - effective_floor)
         signed = np.sign(band_up) * effective
 
         roi_bgr = out[y0:y1, x0:x1].astype(np.float32)
 
         # In auto_gain mode, normalize by the smoothed 99th-percentile ROI band amplitude
-        # (floored so silent/dark scenes don't amplify pure grain into static), while still
-        # letting the Gain slider act as a live sensitivity multiplier around gain=35.
+        # (floored well above empty-room noise so static cribs never get boosted), while
+        # still letting the Gain slider act as a live sensitivity multiplier around gain=35.
         if config.auto_gain:
-            scale_ref = max(0.35, result.band_p99, config.noise_floor * 2.5)
+            scale_ref = max(0.65, result.band_p99, effective_floor * 2.5)
             norm_signed = (signed / scale_ref) * (config.gain / 35.0)
             norm_eff = (effective / scale_ref) * (config.gain / 35.0)
         else:
