@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+config.yaml
+data/
+state/
+secrets/
+samples/
+*.mp4
+*.mkv
+*.ts
+.env
