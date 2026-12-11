@@ -52,7 +52,7 @@ class EulerianLumaProcessor:
         self,
         roi: RoiConfig | None = None,
         config: FilterConfig | None = None,
-        history_seconds: float = 24.0,
+        history_seconds: float = 18.0,
     ) -> None:
         self.roi = roi or RoiConfig()
         self.config = config or FilterConfig()
@@ -64,10 +64,13 @@ class EulerianLumaProcessor:
         self._prev: np.ndarray | None = None
         self._weights: np.ndarray | None = None
         self._last_ts: float | None = None
+        self._start_ts: float | None = None
         self._gross_hold_s: float = 0.0
         self._history: deque[TelemetryPoint] = deque()
+        self._bpm_recent: deque[float] = deque(maxlen=5)
         self._bpm: float | None = None
         self._bpm_confidence: float = 0.0
+        self._bpm_miss_count: int = 0
         self._coherence: float = 0.0
         self._band_p99_ema: float = 0.6
         self._noise_sigma_ema: float = 0.0
@@ -81,10 +84,13 @@ class EulerianLumaProcessor:
         self._prev = None
         self._weights = None
         self._last_ts = None
+        self._start_ts = None
         self._gross_hold_s = 0.0
         self._history.clear()
+        self._bpm_recent.clear()
         self._bpm = None
         self._bpm_confidence = 0.0
+        self._bpm_miss_count = 0
         self._coherence = 0.0
         self._band_p99_ema = 0.6
         self._noise_sigma_ema = 0.0
@@ -155,6 +161,7 @@ class EulerianLumaProcessor:
             self._prev = centered.copy()
             self._weights = None
             self._last_ts = timestamp_s
+            self._start_ts = timestamp_s
             self._gross_hold_s = 0.0
             self._noise_sigma_ema = 0.0
             zeros = np.zeros_like(centered, dtype=np.float32)
@@ -242,14 +249,31 @@ class EulerianLumaProcessor:
 
         signal = self._extract_signed_signal(band, energy, gross_motion=gross_motion)
 
-        self._history.append(TelemetryPoint(timestamp=timestamp_s, signal=signal, energy=energy))
-        cutoff_t = timestamp_s - self.history_seconds
-        while self._history and self._history[0].timestamp < cutoff_t:
-            self._history.popleft()
+        # Skip the first 2s of filter/weight warmup so startup transients don't pollute the FFT.
+        if self._start_ts is not None and (timestamp_s - self._start_ts) >= 2.0:
+            self._history.append(
+                TelemetryPoint(timestamp=timestamp_s, signal=signal, energy=energy)
+            )
+            cutoff_t = timestamp_s - self.history_seconds
+            while self._history and self._history[0].timestamp < cutoff_t:
+                self._history.popleft()
 
         # Recompute rough spectral BPM roughly every 5 frames (~2 Hz at 10 fps).
         if self._frame_count % 5 == 0:
-            self._bpm, self._bpm_confidence, self._coherence = self._estimate_bpm()
+            raw_bpm, raw_conf, self._coherence = self._estimate_bpm()
+            if raw_bpm is not None:
+                self._bpm_miss_count = 0
+                self._bpm_recent.append(raw_bpm)
+                self._bpm = round(float(np.median(self._bpm_recent)), 1)
+                self._bpm_confidence = raw_conf
+            else:
+                # Hold last valid reading briefly (~2.5s = 5 ticks) across a single sigh
+                # or brief pause, then clear cleanly to None if signal stays absent.
+                self._bpm_miss_count += 1
+                if self._bpm_miss_count >= 5:
+                    self._bpm_recent.clear()
+                    self._bpm = None
+                    self._bpm_confidence = 0.0
 
         return ProcessedFrame(
             band=band,
@@ -360,9 +384,9 @@ class EulerianLumaProcessor:
         ):
             return None, 0.0, coherence
 
-        # Reject if sub-band slow drift (< low_hz) is significant relative to the peak.
+        # Reject if sub-band slow drift (< low_hz) dominates the candidate peak.
         sub_mask = (freqs >= 0.04) & (freqs < self.config.low_hz)
-        if np.any(sub_mask) and float(np.max(spectrum[sub_mask])) > 0.35 * peak_power:
+        if np.any(sub_mask) and float(np.max(spectrum[sub_mask])) > 0.55 * peak_power:
             return None, 0.0, coherence
 
         # Measure narrowband prominence against median broadband power (excluding main lobe).
@@ -373,9 +397,15 @@ class EulerianLumaProcessor:
 
         noise_floor_power = float(np.median(spectrum[broad_mask]))
         snr_broad = peak_power / (noise_floor_power + 1e-12)
-        band_fraction = peak_power / (float(np.sum(spectrum[band_indices])) + 1e-12)
 
-        if snr_broad < 12.0 or band_fraction < 0.34:
+        # Sum the Hann 3-bin main lobe [peak-1..peak+1] rather than a single bin so natural
+        # breath-rate variability over 16-18s windows does not artificially fail band purity.
+        lobe_start = max(int(band_indices[0]), peak_idx - 1)
+        lobe_end = min(int(band_indices[-1]) + 1, peak_idx + 2)
+        lobe_power = float(np.sum(spectrum[lobe_start:lobe_end]))
+        lobe_fraction = lobe_power / (float(np.sum(spectrum[band_indices])) + 1e-12)
+
+        if snr_broad < 12.0 or lobe_fraction < 0.38:
             return None, 0.0, coherence
 
         # Parabolic interpolation around peak bin for smoother BPM readout.
