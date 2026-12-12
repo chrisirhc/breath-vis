@@ -74,13 +74,16 @@ class StreamConfig(BaseModel):
     loop: bool = True
     realtime: bool = True
     roi: RoiConfig = Field(default_factory=RoiConfig)
+    ref_roi: RoiConfig | None = None
     filter: FilterConfig = Field(default_factory=FilterConfig)
 
 
 class StreamUpdate(BaseModel):
-    """Partial runtime update for a stream's ROI or filter parameters."""
+    """Partial runtime update for a stream's ROI, reference ROI, or filter parameters."""
 
     roi: RoiConfig | None = None
+    ref_roi: RoiConfig | None = None
+    clear_ref_roi: bool = False
     filter: FilterConfig | None = None
 
 

@@ -18,6 +18,7 @@ def render_overlay(
     config: FilterConfig,
     *,
     waveform: list[dict[str, float]] | None = None,
+    ref_roi_pixels: tuple[int, int, int, int] | None = None,
 ) -> np.ndarray:
     """Render the Eulerian luma overlay onto a copy of frame_bgr."""
     out = frame_bgr.copy()
@@ -94,6 +95,19 @@ def render_overlay(
     if config.show_roi_box:
         box_color = (40, 150, 245) if result.gross_motion else (140, 165, 130)
         cv2.rectangle(out, (x0, y0), (x1 - 1, y1 - 1), box_color, 1, cv2.LINE_AA)
+        if ref_roi_pixels is not None:
+            rx0, ry0, rx1, ry1 = ref_roi_pixels
+            cv2.rectangle(out, (rx0, ry0), (rx1 - 1, ry1 - 1), (155, 160, 175), 1, cv2.LINE_AA)
+            cv2.putText(
+                out,
+                "REF",
+                (rx0 + 4, max(16, ry0 + 14)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.42,
+                (170, 175, 190),
+                1,
+                cv2.LINE_AA,
+            )
 
     if result.gross_motion:
         cv2.putText(

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import math
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Any
 
 import cv2
 import numpy as np
@@ -18,6 +19,28 @@ class TelemetryPoint:
 
 
 @dataclass(slots=True)
+class BpmDiagnostics:
+    """Live FFT spectrum and per-gate pass/fail breakdown for browser tuning HUD."""
+
+    reject_reason: str = "warmup"
+    candidate_bpm: float | None = None
+    gates: list[dict[str, Any]] = field(default_factory=list)
+    spectrum_freqs: list[float] = field(default_factory=list)
+    spectrum_power: list[float] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "reject_reason": self.reject_reason,
+            "candidate_bpm": self.candidate_bpm,
+            "gates": self.gates,
+            "spectrum": {
+                "freqs": self.spectrum_freqs,
+                "power": self.spectrum_power,
+            },
+        }
+
+
+@dataclass(slots=True)
 class ProcessedFrame:
     """Output of one Eulerian luma processing step."""
 
@@ -26,13 +49,14 @@ class ProcessedFrame:
     signal: float  # sign-aligned respiratory waveform sample (luma units)
     energy: float  # RMS band energy inside ROI
     band_p99: float  # Smoothed 99th-percentile |band| inside ROI for auto-gain
-    noise_sigma: float  # Adaptive background noise floor estimate (MAD)
+    noise_sigma: float  # Adaptive background noise floor estimate (p90)
     coherence: float  # Spatial coherence ratio (sig_rms / energy) in [0, 1]
     motion_metric: float  # 90th-percentile frame-to-frame step inside ROI
     gross_motion: bool  # True when gross motion gate is suppressing output
     bpm: float | None  # Experimental spectral-peak BPM inside [low_hz, high_hz]
     bpm_confidence: float  # [0, 1] heuristic spectral peak prominence
     dt: float
+    diagnostics: BpmDiagnostics = field(default_factory=BpmDiagnostics)
 
 
 class EulerianLumaProcessor:
@@ -72,6 +96,7 @@ class EulerianLumaProcessor:
         self._bpm_confidence: float = 0.0
         self._bpm_miss_count: int = 0
         self._coherence: float = 0.0
+        self._diagnostics: BpmDiagnostics = BpmDiagnostics()
         self._band_p99_ema: float = 0.6
         self._noise_sigma_ema: float = 0.0
         self._frame_count: int = 0
@@ -92,6 +117,7 @@ class EulerianLumaProcessor:
         self._bpm_confidence = 0.0
         self._bpm_miss_count = 0
         self._coherence = 0.0
+        self._diagnostics = BpmDiagnostics()
         self._band_p99_ema = 0.6
         self._noise_sigma_ema = 0.0
         self._frame_count = 0
@@ -137,9 +163,29 @@ class EulerianLumaProcessor:
         # Whole-frame subsampled median cancels global IR / auto-exposure flicker even
         # when the ROI is tightly cropped over the baby's chest.
         global_median = float(np.median(luma_u8[::8, ::8]))
-
         patch = luma_u8[y0:y1, x0:x1]
-        pyr = self._build_pyramid_level(patch, self.config.pyramid_level)
+        return self.process_patch(
+            patch,
+            global_median,
+            timestamp_s,
+            roi_pixels=roi_pixels,
+            is_keyframe=is_keyframe,
+        )
+
+    def process_patch(
+        self,
+        patch_u8: np.ndarray,
+        global_median: float,
+        timestamp_s: float,
+        *,
+        roi_pixels: tuple[int, int, int, int] | None = None,
+        is_keyframe: bool = False,
+    ) -> ProcessedFrame:
+        """Process one pre-cropped uint8 ROI patch with its full-frame median baseline."""
+        if roi_pixels is None:
+            roi_pixels = (0, 0, patch_u8.shape[1], patch_u8.shape[0])
+
+        pyr = self._build_pyramid_level(patch_u8, self.config.pyramid_level)
         centered = pyr - global_median
 
         self._frame_count += 1
@@ -178,6 +224,7 @@ class EulerianLumaProcessor:
                 bpm=self._bpm,
                 bpm_confidence=self._bpm_confidence,
                 dt=0.0,
+                diagnostics=self._diagnostics,
             )
 
         dt = float(np.clip(timestamp_s - self._last_ts, 0.01, 0.5))
@@ -260,7 +307,7 @@ class EulerianLumaProcessor:
 
         # Recompute rough spectral BPM roughly every 5 frames (~2 Hz at 10 fps).
         if self._frame_count % 5 == 0:
-            raw_bpm, raw_conf, self._coherence = self._estimate_bpm()
+            raw_bpm, raw_conf, self._coherence, self._diagnostics = self._estimate_bpm()
             if raw_bpm is not None:
                 self._bpm_miss_count = 0
                 self._bpm_recent.append(raw_bpm)
@@ -288,6 +335,7 @@ class EulerianLumaProcessor:
             bpm=self._bpm,
             bpm_confidence=self._bpm_confidence,
             dt=dt,
+            diagnostics=self._diagnostics,
         )
 
     @staticmethod
@@ -332,22 +380,22 @@ class EulerianLumaProcessor:
 
         return float(proj / math.sqrt(flat.size))
 
-    def _estimate_bpm(self) -> tuple[float | None, float, float]:
+    def _estimate_bpm(self) -> tuple[float | None, float, float, BpmDiagnostics]:
         if len(self._history) < 40:
-            return None, 0.0, 0.0
+            return None, 0.0, 0.0, BpmDiagnostics(reject_reason="warmup")
 
         times = np.array([p.timestamp for p in self._history], dtype=np.float64)
         vals = np.array([p.signal for p in self._history], dtype=np.float64)
         energies = np.array([p.energy for p in self._history], dtype=np.float64)
         span = float(times[-1] - times[0])
         if span < 8.0:
-            return None, 0.0, 0.0
+            return None, 0.0, 0.0, BpmDiagnostics(reject_reason="warmup")
 
         # Resample onto a uniform 10 Hz grid so variable-fps drops don't warp frequencies.
         fs = 10.0
         n_samples = int(round(span * fs))
         if n_samples < 60:
-            return None, 0.0, 0.0
+            return None, 0.0, 0.0, BpmDiagnostics(reject_reason="warmup")
 
         uniform_t = np.linspace(times[0], times[-1], n_samples)
         resampled = np.interp(uniform_t, times, vals)
@@ -357,67 +405,152 @@ class EulerianLumaProcessor:
         mean_energy = float(np.mean(energies))
         coherence = round(float(np.clip(rms / (mean_energy + 1e-6), 0.0, 1.0)), 3)
 
-        # Reject empty-crib noise on both dark IR (low rms / low p99) and bright daylight
-        # (low spatial coherence), while allowing low-bitrate signals.
-        if rms < 0.028 or self._band_p99_ema < 0.42 or coherence < 0.14:
-            return None, 0.0, coherence
-
         window = np.hanning(n_samples)
         spectrum = np.abs(np.fft.rfft(resampled * window)) ** 2
         freqs = np.fft.rfftfreq(n_samples, d=1.0 / fs)
 
+        # Build compact normalized spectrum for UI visualization (0.04 .. 1.50 Hz).
+        vis_mask = (freqs >= 0.04) & (freqs <= 1.50)
+        vis_freqs = [round(float(f), 3) for f in freqs[vis_mask]]
+        vis_raw = spectrum[vis_mask]
+        vis_max = float(np.max(vis_raw)) if vis_raw.size > 0 else 0.0
+        vis_power = (
+            [round(float(p / vis_max), 4) for p in vis_raw]
+            if vis_max > 1e-12
+            else [0.0 for _ in vis_freqs]
+        )
+
         band_indices = np.where((freqs >= self.config.low_hz) & (freqs <= self.config.high_hz))[0]
         if band_indices.size < 3:
-            return None, 0.0, coherence
+            return (
+                None,
+                0.0,
+                coherence,
+                BpmDiagnostics(
+                    reject_reason="insufficient_band",
+                    spectrum_freqs=vis_freqs,
+                    spectrum_power=vis_power,
+                ),
+            )
 
         peak_local = int(np.argmax(spectrum[band_indices]))
         peak_idx = int(band_indices[peak_local])
         peak_power = float(spectrum[peak_idx])
 
-        # Require a true interior local maximum in the full spectrum so 1/f slow room
-        # drift sitting on the left cutoff boundary is never mistaken for breathing.
-        if peak_idx <= 0 or peak_idx >= len(spectrum) - 1:
-            return None, 0.0, coherence
-        if not (
-            spectrum[peak_idx] > spectrum[peak_idx - 1]
-            and spectrum[peak_idx] > spectrum[peak_idx + 1]
-        ):
-            return None, 0.0, coherence
+        is_local = (
+            0 < peak_idx < len(spectrum) - 1
+            and bool(
+                spectrum[peak_idx] > spectrum[peak_idx - 1]
+                and spectrum[peak_idx] > spectrum[peak_idx + 1]
+            )
+        )
 
-        # Reject if sub-band slow drift (< low_hz) dominates the candidate peak.
         sub_mask = (freqs >= 0.04) & (freqs < self.config.low_hz)
-        if np.any(sub_mask) and float(np.max(spectrum[sub_mask])) > 0.55 * peak_power:
-            return None, 0.0, coherence
+        sub_ratio = (
+            float(np.max(spectrum[sub_mask]) / (peak_power + 1e-12)) if np.any(sub_mask) else 0.0
+        )
 
-        # Measure narrowband prominence against median broadband power (excluding main lobe).
         broad_mask = (freqs >= 0.10) & (freqs <= 2.50)
         broad_mask[max(0, peak_idx - 1) : min(len(broad_mask), peak_idx + 2)] = False
-        if not np.any(broad_mask):
-            return None, 0.0, coherence
-
-        noise_floor_power = float(np.median(spectrum[broad_mask]))
+        noise_floor_power = float(np.median(spectrum[broad_mask])) if np.any(broad_mask) else 0.0
         snr_broad = peak_power / (noise_floor_power + 1e-12)
 
-        # Sum the Hann 3-bin main lobe [peak-1..peak+1] rather than a single bin so natural
-        # breath-rate variability over 16-18s windows does not artificially fail band purity.
         lobe_start = max(int(band_indices[0]), peak_idx - 1)
         lobe_end = min(int(band_indices[-1]) + 1, peak_idx + 2)
         lobe_power = float(np.sum(spectrum[lobe_start:lobe_end]))
         lobe_fraction = lobe_power / (float(np.sum(spectrum[band_indices])) + 1e-12)
 
-        if snr_broad < 12.0 or lobe_fraction < 0.38:
-            return None, 0.0, coherence
-
         # Parabolic interpolation around peak bin for smoother BPM readout.
         peak_freq = float(freqs[peak_idx])
-        p0 = math.log(spectrum[peak_idx - 1] + 1e-12)
-        p1 = math.log(spectrum[peak_idx] + 1e-12)
-        p2 = math.log(spectrum[peak_idx + 1] + 1e-12)
-        denom = p0 - 2.0 * p1 + p2
-        if abs(denom) > 1e-9:
-            delta = float(np.clip(0.5 * (p0 - p2) / denom, -0.5, 0.5))
-            df = float(freqs[1] - freqs[0])
-            peak_freq += delta * df
+        if is_local:
+            p0 = math.log(spectrum[peak_idx - 1] + 1e-12)
+            p1 = math.log(spectrum[peak_idx] + 1e-12)
+            p2 = math.log(spectrum[peak_idx + 1] + 1e-12)
+            denom = p0 - 2.0 * p1 + p2
+            if abs(denom) > 1e-9:
+                delta = float(np.clip(0.5 * (p0 - p2) / denom, -0.5, 0.5))
+                df = float(freqs[1] - freqs[0])
+                peak_freq += delta * df
+        candidate_bpm = round(peak_freq * 60.0, 1)
+
+        gates = [
+            {
+                "id": "rms",
+                "label": "RMS",
+                "value": round(rms, 4),
+                "threshold": ">= 0.028",
+                "passed": rms >= 0.028,
+            },
+            {
+                "id": "p99",
+                "label": "p99",
+                "value": round(self._band_p99_ema, 3),
+                "threshold": ">= 0.42",
+                "passed": self._band_p99_ema >= 0.42,
+            },
+            {
+                "id": "coherence",
+                "label": "Coherence",
+                "value": coherence,
+                "threshold": ">= 0.14",
+                "passed": coherence >= 0.14,
+            },
+            {
+                "id": "local_peak",
+                "label": "Local Peak",
+                "value": 1 if is_local else 0,
+                "threshold": "interior",
+                "passed": is_local,
+            },
+            {
+                "id": "sub_drift",
+                "label": "Sub-Drift",
+                "value": round(sub_ratio, 2),
+                "threshold": "<= 0.55",
+                "passed": sub_ratio <= 0.55,
+            },
+            {
+                "id": "snr",
+                "label": "SNR",
+                "value": round(min(snr_broad, 9999.0), 1),
+                "threshold": ">= 12",
+                "passed": snr_broad >= 12.0,
+            },
+            {
+                "id": "lobe_purity",
+                "label": "3-Bin Purity",
+                "value": round(lobe_fraction, 2),
+                "threshold": ">= 0.38",
+                "passed": lobe_fraction >= 0.38,
+            },
+        ]
+
+        reject_reason = "ok"
+        if rms < 0.028:
+            reject_reason = "low_rms"
+        elif self._band_p99_ema < 0.42:
+            reject_reason = "low_p99"
+        elif coherence < 0.14:
+            reject_reason = "low_coherence"
+        elif not is_local:
+            reject_reason = "not_local_peak"
+        elif sub_ratio > 0.55:
+            reject_reason = "sub_band_drift"
+        elif snr_broad < 12.0:
+            reject_reason = "low_snr"
+        elif lobe_fraction < 0.38:
+            reject_reason = "low_lobe_purity"
+
+        diag = BpmDiagnostics(
+            reject_reason=reject_reason,
+            candidate_bpm=candidate_bpm,
+            gates=gates,
+            spectrum_freqs=vis_freqs,
+            spectrum_power=vis_power,
+        )
+
+        if reject_reason != "ok":
+            return None, 0.0, coherence, diag
 
         confidence = float(np.clip((snr_broad - 8.0) / 25.0, 0.0, 1.0))
-        return round(peak_freq * 60.0, 1), round(confidence, 2), coherence
+        return candidate_bpm, round(confidence, 2), coherence, diag
