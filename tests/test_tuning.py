@@ -10,7 +10,13 @@ from fastapi.testclient import TestClient
 
 from breath_vis.config import AppConfig, FilterConfig, RoiConfig, ServerConfig, StreamConfig
 from breath_vis.server import create_app
-from breath_vis.tuning import BufferedSample, FrozenClip, autotune_clip, replay_clip
+from breath_vis.tuning import (
+    BufferedSample,
+    FrozenClip,
+    autotune_clip,
+    render_frozen_playback_frame,
+    replay_clip,
+)
 
 
 def _make_synthetic_clip(duration_s: float = 16.0, fps: float = 10.0) -> FrozenClip:
@@ -60,11 +66,16 @@ def test_replay_clip_returns_bpm_diagnostics_ref_stats_and_preview() -> None:
     clip = _make_synthetic_clip(duration_s=16.0)
     cfg = FilterConfig(pyramid_level=0, low_hz=0.20, high_hz=0.85, gain=45.0, noise_floor=0.18)
 
-    rep = replay_clip(clip, cfg, include_preview=True)
+    rep = replay_clip(clip, cfg, include_preview=True, store_for_playback=True)
     assert rep["frames"] == 160
     assert rep["bpm"] is not None
     assert 21.5 <= rep["bpm"] <= 26.5
     assert rep["bpm_lock_pct"] >= 60.0
+
+    # Playback renderer produces valid looping JPEG frames from stored replay results
+    frame_jpg = render_frozen_playback_frame(clip, 10)
+    assert frame_jpg is not None
+    assert frame_jpg[:2] == b"\xff\xd8"
 
     diag = rep["diagnostics"]
     assert diag["reject_reason"] == "ok"
@@ -110,12 +121,13 @@ def test_tuning_api_freeze_replay_autotune_and_ref_roi_lifecycle() -> None:
     app = create_app(cfg)
 
     with TestClient(app) as client:
-        # Before freezing, replay returns 409
+        # Before freezing, replay and frozen.mjpg both return 409
         r409 = client.post(
             "/api/streams/camera_b/tuning/replay",
             json=FilterConfig().model_dump(),
         )
         assert r409.status_code == 409
+        assert client.get("/stream/camera_b/frozen.mjpg").status_code == 409
 
         # Set and clear ref_roi via PATCH
         r_ref = client.patch(
@@ -151,6 +163,13 @@ def test_tuning_api_freeze_replay_autotune_and_ref_roi_lifecycle() -> None:
         )
         assert auto.status_code == 200
         assert len(auto.json()["candidates"]) >= 1
+
+        # Frozen MJPEG stream yields a real looping JPEG frame
+        with client.stream("GET", "/stream/camera_b/frozen.mjpg") as stream_resp:
+            assert stream_resp.status_code == 200
+            first_bytes = next(stream_resp.iter_bytes())
+            assert b"Content-Type: image/jpeg" in first_bytes
+            assert b"\xff\xd8" in first_bytes
 
         unfrz = client.delete("/api/streams/camera_b/tuning/freeze")
         assert unfrz.status_code == 200

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import cv2
@@ -29,13 +29,17 @@ class BufferedSample:
 
 @dataclass(slots=True)
 class FrozenClip:
-    """Immutable in-memory snapshot of up to ~20s of ROI frames for instant replay."""
+    """In-memory snapshot of up to ~20s of ROI frames for instant replay."""
 
     samples: list[BufferedSample]
     preview_bgr: np.ndarray
     roi: RoiConfig
     ref_roi: RoiConfig | None
     created_monotonic: float
+    full_frame_bgr: np.ndarray | None = None
+    replay_results: list[ProcessedFrame] | None = field(default=None, repr=False)
+    replay_config: FilterConfig | None = None
+    replay_rev: int = 0
 
     @property
     def duration_s(self) -> float:
@@ -59,6 +63,7 @@ def replay_clip(
     config: FilterConfig,
     *,
     include_preview: bool = True,
+    store_for_playback: bool = False,
 ) -> dict[str, Any]:
     """Re-run EulerianLumaProcessor over a frozen in-memory clip in ~100ms."""
     if len(clip.samples) < 2:
@@ -72,6 +77,7 @@ def replay_clip(
     last_res: ProcessedFrame | None = None
     peak_res: ProcessedFrame | None = None
     peak_energy = -1.0
+    all_results: list[ProcessedFrame] | None = [] if store_for_playback else None
 
     post_warmup_ticks = 0
     valid_bpms: list[float] = []
@@ -89,6 +95,8 @@ def replay_clip(
             sample.timestamp,
             is_keyframe=sample.is_keyframe,
         )
+        if all_results is not None:
+            all_results.append(res)
         last_res = res
         elapsed = sample.timestamp - t0
         if elapsed >= 3.0:
@@ -116,6 +124,11 @@ def replay_clip(
                 ref_false_bpms += 1
 
     assert last_res is not None
+    if store_for_playback and all_results is not None:
+        clip.replay_results = all_results
+        clip.replay_config = config.model_copy(deep=True)
+        clip.replay_rev += 1
+
     render_res = peak_res or last_res
     preview_bgr = clip.preview_bgr
     ph, pw = preview_bgr.shape[:2]
@@ -304,3 +317,83 @@ def autotune_clip(
 
     results.sort(key=lambda item: item["score"], reverse=True)
     return results[:6]
+
+
+def render_frozen_playback_frame(
+    clip: FrozenClip,
+    index: int,
+    *,
+    jpeg_quality: int = 80,
+) -> bytes | None:
+    """Render frame `index` of the frozen 20s clip with its latest replayed overlay."""
+    results = clip.replay_results
+    cfg = clip.replay_config
+    if not results or cfg is None or not clip.samples:
+        return None
+
+    idx = index % len(results)
+    sample = clip.samples[idx]
+    res = results[idx]
+
+    if clip.full_frame_bgr is not None:
+        canvas = clip.full_frame_bgr.copy()
+        fh, fw = canvas.shape[:2]
+        roi_pixels = clip.roi.to_pixels(fw, fh)
+        ref_pixels = clip.ref_roi.to_pixels(fw, fh) if clip.ref_roi is not None else None
+    else:
+        canvas = clip.preview_bgr.copy()
+        fh, fw = canvas.shape[:2]
+        roi_pixels = (0, 0, fw, fh)
+        ref_pixels = None
+
+    x0, y0, x1, y1 = roi_pixels
+    rw, rh = x1 - x0, y1 - y0
+    if rw > 0 and rh > 0:
+        roi_bgr = cv2.cvtColor(sample.roi_u8, cv2.COLOR_GRAY2BGR)
+        if roi_bgr.shape[1] != rw or roi_bgr.shape[0] != rh:
+            roi_bgr = cv2.resize(roi_bgr, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        canvas[y0:y1, x0:x1] = roi_bgr
+
+    frame_res = ProcessedFrame(
+        band=res.band,
+        roi_pixels=roi_pixels,
+        signal=res.signal,
+        energy=res.energy,
+        band_p99=res.band_p99,
+        noise_sigma=res.noise_sigma,
+        coherence=res.coherence,
+        motion_metric=res.motion_metric,
+        gross_motion=res.gross_motion,
+        bpm=res.bpm,
+        bpm_confidence=res.bpm_confidence,
+        dt=res.dt,
+        diagnostics=res.diagnostics,
+    )
+    rendered = render_overlay(
+        canvas,
+        frame_res,
+        cfg.model_copy(update={"show_hud": False}),
+        ref_roi_pixels=ref_pixels,
+    )
+
+    rel_s = max(0.0, sample.timestamp - clip.samples[0].timestamp)
+    badge = f"FROZEN REPLAY {rel_s:04.1f}s / {clip.duration_s:04.1f}s"
+    cv2.rectangle(rendered, (10, 10), (268, 34), (16, 20, 28), -1)
+    cv2.rectangle(rendered, (10, 10), (268, 34), (45, 155, 245), 1)
+    cv2.putText(
+        rendered,
+        badge,
+        (18, 27),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (90, 195, 250),
+        1,
+        cv2.LINE_AA,
+    )
+
+    ok, encoded = cv2.imencode(
+        ".jpg",
+        rendered,
+        [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality],
+    )
+    return encoded.tobytes() if ok else None
