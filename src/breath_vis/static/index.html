@@ -353,6 +353,140 @@
       grid-template-columns: 1fr 1fr;
       gap: 8px;
     }
+
+    .diag-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .diag-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .diag-title {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .diag-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+    .diag-body.collapsed { display: none; }
+    .diag-body {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .gate-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .gate-pill {
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: #10151f;
+      border: 1px solid var(--border);
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .gate-pill.pass {
+      border-color: rgba(56, 217, 192, 0.4);
+      color: var(--teal);
+      background: rgba(56, 217, 192, 0.08);
+    }
+    .gate-pill.fail {
+      border-color: rgba(245, 158, 45, 0.55);
+      color: var(--amber);
+      background: rgba(245, 158, 45, 0.10);
+    }
+    .gate-pill.ref {
+      border-color: rgba(138, 150, 170, 0.45);
+      color: #c5d0e0;
+      background: rgba(138, 150, 170, 0.10);
+    }
+    #fft-canvas {
+      width: 100%;
+      height: 112px;
+      display: block;
+      background: #0b0e13;
+      border-radius: 6px;
+    }
+    .frozen-panel {
+      display: grid;
+      grid-template-columns: 180px minmax(0, 1fr);
+      gap: 10px;
+      align-items: start;
+      padding: 8px;
+      background: #0d121a;
+      border: 1px solid rgba(245, 158, 45, 0.35);
+      border-radius: 8px;
+    }
+    .frozen-panel[hidden] { display: none; }
+    @media (max-width: 680px) {
+      .frozen-panel { grid-template-columns: 1fr; }
+    }
+    #frozen-preview {
+      width: 100%;
+      height: auto;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #05070a;
+      display: block;
+    }
+    .frozen-meta {
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .frozen-stats {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+    }
+    .autotune-wrap {
+      overflow-x: auto;
+    }
+    .autotune-wrap[hidden] { display: none; }
+    .autotune-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .autotune-table th, .autotune-table td {
+      text-align: left;
+      padding: 5px 8px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }
+    .autotune-table th {
+      color: var(--muted);
+      font-weight: 500;
+      font-size: 11px;
+    }
+    .autotune-table tr:first-child td {
+      color: var(--teal);
+    }
   </style>
 </head>
 <body>
@@ -377,9 +511,11 @@
       <div class="video-toolbar">
         <div class="tool-seg" role="group" aria-label="Interaction mode">
           <button id="btn-tool-roi" class="tool-btn active" type="button">Draw ROI</button>
+          <button id="btn-tool-ref" class="tool-btn" type="button" title="Draw empty crib reference box">Ref Box</button>
           <button id="btn-tool-pan" class="tool-btn" type="button">Pan / Zoom</button>
         </div>
         <div class="tool-group">
+          <button id="btn-clear-ref" type="button" hidden>Clear Ref</button>
           <button id="btn-zoom-out" type="button" aria-label="Zoom out">&minus;</button>
           <span id="zoom-readout" class="zoom-readout">1.0&times;</span>
           <button id="btn-zoom-in" type="button" aria-label="Zoom in">+</button>
@@ -412,6 +548,51 @@
         </div>
         <canvas id="wave-canvas" width="900" height="92"></canvas>
       </div>
+
+      <div class="diag-card">
+        <div class="diag-header">
+          <div class="diag-title">
+            <span>Diagnostics &amp; Tuning Lab</span>
+            <span id="diag-mode-pill" class="pill live">LIVE</span>
+            <span id="diag-summary" style="font-weight:400;color:var(--muted);"></span>
+          </div>
+          <div class="diag-actions">
+            <button id="btn-freeze" type="button" class="primary">Freeze 20s</button>
+            <button id="btn-autotune" type="button" disabled>Auto-Suggest</button>
+            <button id="btn-toggle-diag" type="button">Hide</button>
+          </div>
+        </div>
+        <div id="diag-body" class="diag-body">
+          <div id="gate-row" class="gate-row"></div>
+          <canvas id="fft-canvas" width="900" height="112"></canvas>
+
+          <div id="frozen-panel" class="frozen-panel" hidden>
+            <img id="frozen-preview" alt="Frozen ROI replay preview" />
+            <div class="frozen-meta">
+              <div style="color:var(--amber);font-weight:600;">Frozen Replay Mode &mdash; adjust sliders for ~100ms instant feedback</div>
+              <div id="frozen-stats" class="frozen-stats"></div>
+              <div id="frozen-hint" style="font-size:11px;">Peak-motion ROI frame shown at left. Click <strong>Auto-Suggest</strong> to sweep presets, or <strong>Resume Live</strong> to discard the RAM clip.</div>
+            </div>
+          </div>
+
+          <div id="autotune-wrap" class="autotune-wrap" hidden>
+            <table class="autotune-table">
+              <thead>
+                <tr>
+                  <th>Preset</th>
+                  <th>BPM</th>
+                  <th>Lock %</th>
+                  <th>SNR</th>
+                  <th>Lit %</th>
+                  <th>Ref</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="autotune-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
     </div>
 
     <aside id="controls-panel" class="mobile-collapsed">
@@ -425,16 +606,16 @@
       </div>
 
       <div class="control">
-        <label>Gain <span id="val-gain">35</span></label>
-        <input id="ctrl-gain" type="range" min="1" max="120" step="1" value="35" />
+        <label>Gain <span id="val-gain">45</span></label>
+        <input id="ctrl-gain" type="range" min="1" max="120" step="1" value="45" />
       </div>
       <div class="check-row">
         <label for="ctrl-auto_gain">Auto-Gain (ROI 99th-pct)</label>
         <input id="ctrl-auto_gain" type="checkbox" checked />
       </div>
       <div class="control">
-        <label>Noise Floor <span id="val-noise_floor">0.08</span></label>
-        <input id="ctrl-noise_floor" type="range" min="0" max="2.0" step="0.02" value="0.08" />
+        <label>Noise Floor <span id="val-noise_floor">0.18</span></label>
+        <input id="ctrl-noise_floor" type="range" min="0" max="2.0" step="0.02" value="0.18" />
       </div>
       <div class="control">
         <label>Overlay Opacity <span id="val-alpha">0.60</span></label>
@@ -445,12 +626,16 @@
         <input id="ctrl-low_hz" type="range" min="0.08" max="0.80" step="0.02" value="0.20" />
       </div>
       <div class="control">
-        <label>Bandpass High (Hz) <span id="val-high_hz">0.75</span></label>
-        <input id="ctrl-high_hz" type="range" min="0.35" max="2.50" step="0.05" value="0.75" />
+        <label>Bandpass High (Hz) <span id="val-high_hz">0.85</span></label>
+        <input id="ctrl-high_hz" type="range" min="0.35" max="2.50" step="0.05" value="0.85" />
       </div>
       <div class="control">
         <label>Pyramid Level <span id="val-pyramid_level">1</span></label>
         <input id="ctrl-pyramid_level" type="range" min="0" max="4" step="1" value="1" />
+      </div>
+      <div class="control">
+        <label>Spatial Blur <span id="val-spatial_blur_ksize">5</span></label>
+        <input id="ctrl-spatial_blur_ksize" type="range" min="1" max="15" step="2" value="5" />
       </div>
       <div class="control">
         <label>Keyframe Damp <span id="val-keyframe_damp">0.00</span></label>
@@ -488,21 +673,28 @@
       streams: [],
       current: null,
       roi: { x: 0.25, y: 0.20, w: 0.50, h: 0.60 },
+      refRoi: null,
       filter: {},
       canSave: false,
       dirty: false,
-      toolMode: "roi", // "roi" | "pan"
+      toolMode: "roi", // "roi" | "ref" | "pan"
       view: { zoom: 1.0, tx: 0, ty: 0 },
       dragStart: null,
       dragStartClient: null,
       dragRect: null,
       dragSource: null,
-      dragAction: null, // "roi" | "pan" | "pinch"
+      dragAction: null, // "roi" | "ref" | "pan" | "pinch"
       panOrigin: null,
       pinchOrigin: null,
       activePointerId: null,
       activeTouchId: null,
       patchTimer: null,
+      replayTimer: null,
+      frozen: false,
+      frozenDuration: 0,
+      bufferSeconds: 0,
+      lastDiagnostics: null,
+      lastRefStats: null,
       lastImgRefreshMs: 0,
       lastFrameSeq: -1,
       stalePolls: 0,
@@ -520,6 +712,8 @@
     const roiCtx = roiCanvas.getContext("2d");
     const waveCanvas = $("wave-canvas");
     const waveCtx = waveCanvas.getContext("2d");
+    const fftCanvas = $("fft-canvas");
+    const fftCtx = fftCanvas.getContext("2d");
     const controlsPanel = $("controls-panel");
 
     const SLIDERS = [
@@ -529,6 +723,7 @@
       "low_hz",
       "high_hz",
       "pyramid_level",
+      "spatial_blur_ksize",
       "keyframe_damp",
       "gross_motion_threshold",
     ];
@@ -587,28 +782,31 @@
       streamImg.removeAttribute("src");
     }
 
+    function parseBoxParam(raw) {
+      if (!raw) return null;
+      const parts = raw.split(",").map((v) => Number(v));
+      if (parts.length !== 4 || !parts.every((v) => Number.isFinite(v))) return null;
+      const [x, y, w, h] = parts;
+      if (x >= 0 && x < 1 && y >= 0 && y < 1 && w >= 0.02 && w <= 1 && h >= 0.02 && h <= 1) {
+        return {
+          x: Number(x.toFixed(4)),
+          y: Number(y.toFixed(4)),
+          w: Number(Math.min(w, 1 - x).toFixed(4)),
+          h: Number(Math.min(h, 1 - y).toFixed(4)),
+        };
+      }
+      return null;
+    }
+
     function parseHashState() {
       const raw = (window.location.hash || "").replace(/^#/, "");
-      if (!raw) return { stream: null, roi: null };
+      if (!raw) return { stream: null, roi: null, refRoi: null };
       const params = new URLSearchParams(raw);
-      const stream = params.get("stream") || null;
-      let roi = null;
-      const roiRaw = params.get("roi");
-      if (roiRaw) {
-        const parts = roiRaw.split(",").map((v) => Number(v));
-        if (parts.length === 4 && parts.every((v) => Number.isFinite(v))) {
-          const [x, y, w, h] = parts;
-          if (x >= 0 && x < 1 && y >= 0 && y < 1 && w >= 0.02 && w <= 1 && h >= 0.02 && h <= 1) {
-            roi = {
-              x: Number(x.toFixed(4)),
-              y: Number(y.toFixed(4)),
-              w: Number(Math.min(w, 1 - x).toFixed(4)),
-              h: Number(Math.min(h, 1 - y).toFixed(4)),
-            };
-          }
-        }
-      }
-      return { stream, roi };
+      return {
+        stream: params.get("stream") || null,
+        roi: parseBoxParam(params.get("roi")),
+        refRoi: parseBoxParam(params.get("ref")),
+      };
     }
 
     function syncUrlHash() {
@@ -616,10 +814,11 @@
       const params = new URLSearchParams();
       params.set("stream", state.current);
       const { x, y, w, h } = state.roi;
-      params.set(
-        "roi",
-        [x, y, w, h].map((v) => Number(v).toFixed(4)).join(",")
-      );
+      params.set("roi", [x, y, w, h].map((v) => Number(v).toFixed(4)).join(","));
+      if (state.refRoi) {
+        const r = state.refRoi;
+        params.set("ref", [r.x, r.y, r.w, r.h].map((v) => Number(v).toFixed(4)).join(","));
+      }
       const nextHash = "#" + params.toString();
       if (window.location.hash !== nextHash) {
         try {
@@ -657,16 +856,20 @@
         (state.streams[0] && state.streams[0].name);
 
       if (initial) {
-        await selectStream(initial, hashState.roi);
+        await selectStream(initial, hashState.roi, hashState.refRoi);
       }
       setInterval(pollTelemetry, 250);
     }
 
-    async function selectStream(name, overrideRoi = null) {
+    async function selectStream(name, overrideRoi = null, overrideRefRoi = null) {
       if (!name) return;
+      if (state.frozen) {
+        await exitFrozenMode(false);
+      }
       state.current = name;
       state.lastFrameSeq = -1;
       state.stalePolls = 0;
+      state.bufferSeconds = 0;
       resetView();
       syncFeedSelector();
       try { localStorage.setItem(STORAGE_KEY, name); } catch (_) {}
@@ -675,14 +878,21 @@
       if (!resp.ok) return;
       const cfg = await resp.json();
       state.roi = cfg.roi;
+      state.refRoi = cfg.ref_roi || null;
       state.filter = cfg.filter;
       syncControls();
+      const patchOpts = {};
       if (overrideRoi) {
         state.roi = overrideRoi;
-        syncUrlHash();
-        schedulePatch(true);
-      } else {
-        syncUrlHash();
+        patchOpts.includeRoi = true;
+      }
+      if (overrideRefRoi) {
+        state.refRoi = overrideRefRoi;
+        patchOpts.includeRef = true;
+      }
+      syncUrlHash();
+      if (patchOpts.includeRoi || patchOpts.includeRef) {
+        schedulePatch(patchOpts);
       }
       pollTelemetry();
     }
@@ -693,25 +903,36 @@
         if (!el || state.filter[key] === undefined) continue;
         el.value = state.filter[key];
         $(`val-${key}`).textContent = Number(state.filter[key]).toFixed(
-          key === "gain" || key === "pyramid_level" ? 0 : key === "gross_motion_threshold" ? 1 : 2
+          key === "gain" || key === "pyramid_level" || key === "spatial_blur_ksize"
+            ? 0
+            : key === "gross_motion_threshold"
+            ? 1
+            : 2
         );
       }
       $("ctrl-auto_gain").checked = Boolean(state.filter.auto_gain);
       $("ctrl-show_roi_box").checked = Boolean(state.filter.show_roi_box);
       $("ctrl-show_hud").checked = Boolean(state.filter.show_hud);
+      $("btn-clear-ref").hidden = !state.refRoi;
       for (const btn of document.querySelectorAll(".mode-btn")) {
         btn.classList.toggle("active", btn.dataset.mode === state.filter.display_mode);
       }
+      if (state.lastDiagnostics) {
+        drawFftSpectrum(state.lastDiagnostics);
+      }
     }
 
-    function schedulePatch(includeRoi = false) {
+    function schedulePatch(opts = false) {
       if (!state.current) return;
-      if (includeRoi) syncUrlHash();
+      const options = typeof opts === "boolean" ? { includeRoi: opts } : (opts || {});
+      if (options.includeRoi || options.includeRef || options.clearRef) syncUrlHash();
       setDirty(true);
       clearTimeout(state.patchTimer);
       state.patchTimer = setTimeout(async () => {
         const payload = { filter: state.filter };
-        if (includeRoi) payload.roi = state.roi;
+        if (options.includeRoi) payload.roi = state.roi;
+        if (options.clearRef) payload.clear_ref_roi = true;
+        else if (options.includeRef && state.refRoi) payload.ref_roi = state.refRoi;
         const resp = await fetch(`/api/streams/${encodeURIComponent(state.current)}/config`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
@@ -720,17 +941,24 @@
         if (resp.ok) {
           const updated = await resp.json();
           state.roi = updated.roi;
+          state.refRoi = updated.ref_roi || null;
           state.filter = updated.filter;
           syncControls();
-          if (includeRoi) syncUrlHash();
+          if (options.includeRoi || options.includeRef || options.clearRef) syncUrlHash();
         }
       }, 90);
+      if (state.frozen && !options.includeRoi && !options.includeRef && !options.clearRef) {
+        scheduleFrozenReplay();
+      }
     }
 
     for (const key of SLIDERS) {
       const el = $(`ctrl-${key}`);
       el.addEventListener("input", () => {
-        const num = key === "pyramid_level" ? parseInt(el.value, 10) : parseFloat(el.value);
+        const num =
+          key === "pyramid_level" || key === "spatial_blur_ksize"
+            ? parseInt(el.value, 10)
+            : parseFloat(el.value);
         state.filter[key] = num;
         if (key === "low_hz" && state.filter.high_hz <= num + 0.08) {
           state.filter.high_hz = Math.min(2.5, Number((num + 0.15).toFixed(2)));
@@ -799,7 +1027,7 @@
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") {
         stopStreamImage();
-      } else if (document.visibilityState === "visible" && state.current) {
+      } else if (document.visibilityState === "visible" && state.current && !state.frozen) {
         refreshStreamImage();
       }
     });
@@ -818,11 +1046,14 @@
     function setToolMode(mode) {
       state.toolMode = mode;
       $("btn-tool-roi").classList.toggle("active", mode === "roi");
+      $("btn-tool-ref").classList.toggle("active", mode === "ref");
       $("btn-tool-pan").classList.toggle("active", mode === "pan");
       roiCanvas.classList.toggle("pan-mode", mode === "pan");
       $("video-hint").textContent =
         mode === "pan"
           ? "Drag to pan · pinch / scroll to zoom"
+          : mode === "ref"
+          ? "Drag over an empty crib corner to set noise reference"
           : "Drag to draw ROI · pinch / scroll to zoom · Shift+drag to pan";
     }
 
@@ -893,7 +1124,13 @@
     }
 
     $("btn-tool-roi").addEventListener("click", () => setToolMode("roi"));
+    $("btn-tool-ref").addEventListener("click", () => setToolMode("ref"));
     $("btn-tool-pan").addEventListener("click", () => setToolMode("pan"));
+    $("btn-clear-ref").addEventListener("click", () => {
+      state.refRoi = null;
+      syncControls();
+      schedulePatch({ clearRef: true });
+    });
     $("btn-zoom-in").addEventListener("click", () => zoomAroundCenter(1.4));
     $("btn-zoom-out").addEventListener("click", () => zoomAroundCenter(1 / 1.4));
     $("btn-zoom-reset").addEventListener("click", resetView);
@@ -915,10 +1152,18 @@
       const h = parseHashState();
       const names = new Set(state.streams.map((s) => s.name));
       if (h.stream && names.has(h.stream) && h.stream !== state.current) {
-        selectStream(h.stream, h.roi);
-      } else if (h.roi && state.current) {
-        state.roi = h.roi;
-        schedulePatch(true);
+        selectStream(h.stream, h.roi, h.refRoi);
+      } else if (state.current) {
+        const opts = {};
+        if (h.roi) {
+          state.roi = h.roi;
+          opts.includeRoi = true;
+        }
+        if (h.refRoi) {
+          state.refRoi = h.refRoi;
+          opts.includeRef = true;
+        }
+        if (opts.includeRoi || opts.includeRef) schedulePatch(opts);
       }
     });
 
@@ -940,9 +1185,10 @@
       const ry = state.view.ty + y * roiCanvas.height * z;
       const rw = w * roiCanvas.width * z;
       const rh = h * roiCanvas.height * z;
-      roiCtx.fillStyle = "rgba(56, 217, 192, 0.14)";
+      const isRef = state.dragAction === "ref";
+      roiCtx.fillStyle = isRef ? "rgba(170, 182, 200, 0.16)" : "rgba(56, 217, 192, 0.14)";
       roiCtx.fillRect(rx, ry, rw, rh);
-      roiCtx.strokeStyle = "#38d9c0";
+      roiCtx.strokeStyle = isRef ? "#b2bfd4" : "#38d9c0";
       roiCtx.lineWidth = 2;
       roiCtx.setLineDash([6, 4]);
       roiCtx.strokeRect(rx, ry, rw, rh);
@@ -963,10 +1209,10 @@
       };
     }
 
-    function startRoiDrag(source, clientX, clientY) {
+    function startRoiDrag(source, clientX, clientY, action = "roi") {
       resizeRoiCanvas();
       state.dragSource = source;
-      state.dragAction = "roi";
+      state.dragAction = action;
       state.dragStart = normClientPoint(clientX, clientY);
       state.dragStartClient = { x: clientX, y: clientY };
       state.dragRect = null;
@@ -1006,19 +1252,27 @@
     }
 
     function finishInteraction(commit) {
-      if (commit && state.dragAction === "roi" && state.dragRect) {
+      if (commit && (state.dragAction === "roi" || state.dragAction === "ref") && state.dragRect) {
         const z = state.view.zoom;
         const rect = roiCanvas.getBoundingClientRect();
         const pxW = state.dragRect.w * (rect.width || 1) * z;
         const pxH = state.dragRect.h * (rect.height || 1) * z;
         if (pxW >= 12 && pxH >= 12 && state.dragRect.w >= 0.02 && state.dragRect.h >= 0.02) {
-          state.roi = {
+          const box = {
             x: Number(state.dragRect.x.toFixed(4)),
             y: Number(state.dragRect.y.toFixed(4)),
             w: Number(state.dragRect.w.toFixed(4)),
             h: Number(state.dragRect.h.toFixed(4)),
           };
-          schedulePatch(true);
+          if (state.dragAction === "ref") {
+            state.refRoi = box;
+            syncControls();
+            schedulePatch({ includeRef: true });
+            setToolMode("roi");
+          } else {
+            state.roi = box;
+            schedulePatch({ includeRoi: true });
+          }
         }
       }
       state.dragStart = null;
@@ -1085,7 +1339,7 @@
       if (state.toolMode === "pan") {
         startPanDrag("touch", touch.clientX, touch.clientY);
       } else {
-        startRoiDrag("touch", touch.clientX, touch.clientY);
+        startRoiDrag("touch", touch.clientX, touch.clientY, state.toolMode === "ref" ? "ref" : "roi");
       }
     }, { passive: false });
 
@@ -1133,12 +1387,13 @@
         return;
       }
       const ended = findTouchById(evt.changedTouches, state.activeTouchId);
+      const isBox = state.dragAction === "roi" || state.dragAction === "ref";
       if (ended) {
         evt.preventDefault();
-        if (state.dragAction === "roi") moveRoiDrag(ended.clientX, ended.clientY);
-        finishInteraction(state.dragAction === "roi");
+        if (isBox) moveRoiDrag(ended.clientX, ended.clientY);
+        finishInteraction(isBox);
       } else if (evt.touches.length === 0) {
-        finishInteraction(state.dragAction === "roi");
+        finishInteraction(isBox);
       }
     }, { passive: false });
 
@@ -1170,7 +1425,7 @@
       if (wantsPan) {
         startPanDrag("pointer", evt.clientX, evt.clientY);
       } else {
-        startRoiDrag("pointer", evt.clientX, evt.clientY);
+        startRoiDrag("pointer", evt.clientX, evt.clientY, state.toolMode === "ref" ? "ref" : "roi");
       }
     });
 
@@ -1185,8 +1440,9 @@
 
     roiCanvas.addEventListener("pointerup", (evt) => {
       if (state.dragSource !== "pointer" || evt.pointerId !== state.activePointerId) return;
-      if (state.dragAction === "roi") moveRoiDrag(evt.clientX, evt.clientY);
-      finishInteraction(state.dragAction === "roi");
+      const isBox = state.dragAction === "roi" || state.dragAction === "ref";
+      if (isBox) moveRoiDrag(evt.clientX, evt.clientY);
+      finishInteraction(isBox);
     });
 
     roiCanvas.addEventListener("pointercancel", (evt) => {
@@ -1194,8 +1450,331 @@
       finishInteraction(false);
     });
 
+    // --- Tier 1 & Tier 2: Live Diagnostics HUD + 20s Freeze Replay & Auto-Suggest ---
+    $("btn-toggle-diag").addEventListener("click", () => {
+      const body = $("diag-body");
+      const collapsed = body.classList.toggle("collapsed");
+      $("btn-toggle-diag").textContent = collapsed ? "Show" : "Hide";
+    });
+
+    $("btn-freeze").addEventListener("click", async () => {
+      if (!state.current) return;
+      if (state.frozen) {
+        await exitFrozenMode(true);
+      } else {
+        await enterFrozenMode();
+      }
+    });
+
+    $("btn-autotune").addEventListener("click", async () => {
+      if (!state.current || !state.frozen) return;
+      await runAutotune();
+    });
+
+    function updateFreezeUi() {
+      const btn = $("btn-freeze");
+      const pill = $("diag-mode-pill");
+      const autoBtn = $("btn-autotune");
+      const panel = $("frozen-panel");
+      if (state.frozen) {
+        btn.textContent = "Resume Live";
+        btn.classList.remove("primary");
+        btn.classList.add("dirty");
+        pill.textContent = `FROZEN ${state.frozenDuration.toFixed(1)}s`;
+        pill.className = "pill warn";
+        autoBtn.disabled = false;
+        panel.hidden = false;
+      } else {
+        const secs = state.bufferSeconds > 0 ? ` (${state.bufferSeconds.toFixed(0)}s)` : "";
+        btn.textContent = `Freeze 20s${secs}`;
+        btn.classList.add("primary");
+        btn.classList.remove("dirty");
+        pill.textContent = "LIVE";
+        pill.className = "pill live";
+        autoBtn.disabled = true;
+        panel.hidden = true;
+        $("autotune-wrap").hidden = true;
+      }
+    }
+
+    async function enterFrozenMode() {
+      const btn = $("btn-freeze");
+      btn.disabled = true;
+      btn.textContent = "Freezing...";
+      try {
+        const resp = await fetch(
+          `/api/streams/${encodeURIComponent(state.current)}/tuning/freeze`,
+          { method: "POST" }
+        );
+        if (!resp.ok) {
+          const err = await resp.json().catch(() => ({}));
+          $("diag-summary").textContent = err.detail || "Need more live video buffered first";
+          return;
+        }
+        const data = await resp.json();
+        state.frozen = true;
+        state.frozenDuration = Number(data.duration_s || 0);
+        // Pause live MJPEG while tuning the frozen RAM clip so server RTSP stays idle.
+        stopStreamImage();
+        $("diag-body").classList.remove("collapsed");
+        $("btn-toggle-diag").textContent = "Hide";
+        updateFreezeUi();
+        if (data.replay) applyReplayResult(data.replay);
+      } finally {
+        btn.disabled = false;
+        updateFreezeUi();
+      }
+    }
+
+    async function exitFrozenMode(resumeStream = true) {
+      const stream = state.current;
+      state.frozen = false;
+      state.frozenDuration = 0;
+      clearTimeout(state.replayTimer);
+      updateFreezeUi();
+      if (stream) {
+        await fetch(
+          `/api/streams/${encodeURIComponent(stream)}/tuning/freeze`,
+          { method: "DELETE" }
+        ).catch(() => {});
+        if (resumeStream && document.visibilityState === "visible") {
+          refreshStreamImage();
+        }
+      }
+    }
+
+    function scheduleFrozenReplay() {
+      if (!state.frozen || !state.current) return;
+      clearTimeout(state.replayTimer);
+      state.replayTimer = setTimeout(async () => {
+        if (!state.frozen || !state.current) return;
+        const resp = await fetch(
+          `/api/streams/${encodeURIComponent(state.current)}/tuning/replay`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(state.filter),
+          }
+        );
+        if (resp.ok) {
+          const rep = await resp.json();
+          applyReplayResult(rep);
+        } else if (resp.status === 409) {
+          await exitFrozenMode(true);
+        }
+      }, 110);
+    }
+
+    function applyReplayResult(rep) {
+      if (rep.bpm !== null && rep.bpm !== undefined) {
+        $("bpm-value").textContent = `~${rep.bpm.toFixed(0)} BPM`;
+        $("bpm-conf").textContent = `lock ${rep.bpm_lock_pct.toFixed(0)}%`;
+      } else {
+        $("bpm-value").textContent = "-- BPM";
+        $("bpm-conf").textContent = `lock ${rep.bpm_lock_pct.toFixed(0)}%`;
+      }
+      if (rep.preview_jpeg_b64) {
+        $("frozen-preview").src = `data:image/jpeg;base64,${rep.preview_jpeg_b64}`;
+      }
+      const refText = rep.ref_stats
+        ? ` · Chest/Ref p99: ${rep.ref_stats.ratio_p99.toFixed(1)}×`
+        : "";
+      $("frozen-stats").textContent =
+        `Lock ${rep.bpm_lock_pct.toFixed(0)}% · BPM std ±${rep.bpm_std.toFixed(1)} · Lit ${rep.lit_pct.toFixed(1)}% · p99 ${rep.band_p99.toFixed(2)}${refText}`;
+      drawWaveform(rep.waveform || []);
+      renderDiagnostics(rep.diagnostics, rep.ref_stats, rep.bpm, rep.bpm_confidence);
+    }
+
+    async function runAutotune() {
+      const btn = $("btn-autotune");
+      btn.disabled = true;
+      btn.textContent = "Sweeping...";
+      try {
+        const resp = await fetch(
+          `/api/streams/${encodeURIComponent(state.current)}/tuning/autotune`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(state.filter),
+          }
+        );
+        if (!resp.ok) return;
+        const data = await resp.json();
+        renderAutotuneTable(data.candidates || []);
+      } finally {
+        btn.textContent = "Auto-Suggest";
+        btn.disabled = !state.frozen;
+      }
+    }
+
+    function renderAutotuneTable(candidates) {
+      const wrap = $("autotune-wrap");
+      const tbody = $("autotune-body");
+      tbody.innerHTML = "";
+      if (!candidates.length) {
+        wrap.hidden = true;
+        return;
+      }
+      wrap.hidden = false;
+      for (const c of candidates) {
+        const tr = document.createElement("tr");
+        const bpmStr = c.bpm !== null && c.bpm !== undefined
+          ? `${c.bpm.toFixed(1)}`
+          : (c.candidate_bpm ? `(${c.candidate_bpm.toFixed(1)})` : "--");
+        const refStr = c.ref_stats
+          ? (c.ref_stats.false_bpm_ticks > 0
+              ? `FAIL (${c.ref_stats.false_bpm_ticks})`
+              : `${c.ref_stats.ratio_p99.toFixed(1)}×`)
+          : "—";
+        tr.innerHTML =
+          `<td>${c.label}</td>` +
+          `<td>${bpmStr}</td>` +
+          `<td>${c.bpm_lock_pct.toFixed(0)}%</td>` +
+          `<td>${Number(c.snr || 0).toFixed(0)}</td>` +
+          `<td>${c.lit_pct.toFixed(1)}%</td>` +
+          `<td>${refStr}</td>` +
+          `<td><button type="button" class="primary">Apply</button></td>`;
+        tr.querySelector("button").addEventListener("click", () => {
+          state.filter = { ...state.filter, ...c.filter };
+          syncControls();
+          schedulePatch(false);
+        });
+        tbody.appendChild(tr);
+      }
+    }
+
+    function renderDiagnostics(diag, refStats, bpm, bpmConf) {
+      state.lastDiagnostics = diag;
+      state.lastRefStats = refStats;
+      const row = $("gate-row");
+      const summary = $("diag-summary");
+      row.innerHTML = "";
+
+      if (!diag) {
+        summary.textContent = "waiting for frames...";
+        drawFftSpectrum(null);
+        return;
+      }
+
+      if (diag.reject_reason === "ok" && bpm !== null && bpm !== undefined) {
+        summary.textContent = `Locked ~${bpm.toFixed(1)} BPM (conf ${Math.round((bpmConf || 0) * 100)}%)`;
+      } else if (diag.reject_reason === "warmup") {
+        summary.textContent = "Warming up (~10s window needed)";
+      } else {
+        const cand = diag.candidate_bpm ? `Candidate ${diag.candidate_bpm.toFixed(1)} BPM · ` : "";
+        summary.textContent = `${cand}Blocked by ${diag.reject_reason}`;
+      }
+
+      for (const g of diag.gates || []) {
+        const pill = document.createElement("span");
+        pill.className = `gate-pill ${g.passed ? "pass" : "fail"}`;
+        const val = g.id === "local_peak" ? (g.passed ? "yes" : "no") : g.value;
+        pill.textContent = `${g.label}: ${val} (${g.threshold})`;
+        row.appendChild(pill);
+      }
+
+      if (refStats) {
+        const refPill = document.createElement("span");
+        refPill.className = "gate-pill ref";
+        const refBpm = refStats.bpm !== null && refStats.bpm !== undefined
+          ? `${refStats.bpm.toFixed(0)} BPM`
+          : "quiet";
+        refPill.textContent =
+          `Chest/Ref: E ${refStats.ratio_energy.toFixed(1)}× · p99 ${refStats.ratio_p99.toFixed(1)}× · Ref ${refBpm}`;
+        row.appendChild(refPill);
+      }
+
+      drawFftSpectrum(diag);
+    }
+
+    function drawFftSpectrum(diag) {
+      const w = fftCanvas.width;
+      const h = fftCanvas.height;
+      fftCtx.clearRect(0, 0, w, h);
+
+      const minHz = 0.04;
+      const maxHz = 1.50;
+      const padL = 10;
+      const padR = 10;
+      const padT = 16;
+      const padB = 20;
+      const plotW = w - padL - padR;
+      const plotH = h - padT - padB;
+      const hzToX = (hz) => padL + ((hz - minHz) / (maxHz - minHz)) * plotW;
+
+      // Shaded active bandpass [low_hz, high_hz]
+      const lo = Math.max(minHz, Number(state.filter.low_hz || 0.2));
+      const hi = Math.min(maxHz, Number(state.filter.high_hz || 0.85));
+      if (hi > lo) {
+        fftCtx.fillStyle = "rgba(56, 217, 192, 0.10)";
+        fftCtx.fillRect(hzToX(lo), padT, hzToX(hi) - hzToX(lo), plotH);
+      }
+
+      // Baseline & frequency tick labels (Hz / BPM)
+      fftCtx.strokeStyle = "#1f2735";
+      fftCtx.lineWidth = 1;
+      fftCtx.beginPath();
+      fftCtx.moveTo(padL, padT + plotH);
+      fftCtx.lineTo(padL + plotW, padT + plotH);
+      fftCtx.stroke();
+
+      fftCtx.fillStyle = "#7a869b";
+      fftCtx.font = "10px -apple-system, BlinkMacSystemFont, sans-serif";
+      fftCtx.textAlign = "center";
+      for (const hz of [0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4]) {
+        const x = hzToX(hz);
+        fftCtx.strokeStyle = hz === 1.0 ? "rgba(239, 100, 97, 0.55)" : "#19202d";
+        fftCtx.setLineDash(hz === 1.0 ? [4, 3] : []);
+        fftCtx.beginPath();
+        fftCtx.moveTo(x, padT);
+        fftCtx.lineTo(x, padT + plotH);
+        fftCtx.stroke();
+        fftCtx.setLineDash([]);
+        fftCtx.fillStyle = hz === 1.0 ? "#ef6461" : "#7a869b";
+        fftCtx.fillText(hz === 1.0 ? "1.0Hz GOP" : `${hz.toFixed(1)}Hz (${Math.round(hz * 60)})`, x, h - 5);
+      }
+
+      if (!diag || !diag.spectrum || !diag.spectrum.freqs || diag.spectrum.freqs.length < 2) {
+        return;
+      }
+      const freqs = diag.spectrum.freqs;
+      const power = diag.spectrum.power;
+
+      // Spectrum curve + subtle fill
+      fftCtx.beginPath();
+      for (let i = 0; i < freqs.length; i++) {
+        const x = hzToX(freqs[i]);
+        const y = padT + plotH - Math.max(0, Math.min(1, power[i])) * plotH;
+        if (i === 0) fftCtx.moveTo(x, y);
+        else fftCtx.lineTo(x, y);
+      }
+      fftCtx.strokeStyle = "#38d9c0";
+      fftCtx.lineWidth = 2;
+      fftCtx.stroke();
+
+      // Candidate peak marker
+      if (diag.candidate_bpm) {
+        const pkHz = diag.candidate_bpm / 60.0;
+        if (pkHz >= minHz && pkHz <= maxHz) {
+          const px = hzToX(pkHz);
+          fftCtx.strokeStyle = diag.reject_reason === "ok" ? "#38d9c0" : "#f59e2d";
+          fftCtx.lineWidth = 1.5;
+          fftCtx.setLineDash([3, 3]);
+          fftCtx.beginPath();
+          fftCtx.moveTo(px, padT);
+          fftCtx.lineTo(px, padT + plotH);
+          fftCtx.stroke();
+          fftCtx.setLineDash([]);
+          fftCtx.fillStyle = diag.reject_reason === "ok" ? "#38d9c0" : "#f59e2d";
+          fftCtx.textAlign = "left";
+          fftCtx.fillText(`${diag.candidate_bpm.toFixed(1)} BPM`, Math.min(w - 64, px + 4), padT + 10);
+        }
+      }
+    }
+
     async function pollTelemetry() {
       if (!state.current || document.visibilityState === "hidden") return;
+      if (state.frozen) return;
       try {
         const resp = await fetch(
           `/api/streams/${encodeURIComponent(state.current)}/telemetry`,
@@ -1207,6 +1786,9 @@
         }
         if (!resp.ok) return;
         const t = await resp.json();
+
+        state.bufferSeconds = Number(t.buffer_seconds || 0);
+        updateFreezeUi();
 
         const statusEl = $("status-pill");
         statusEl.textContent = t.status || "unknown";
@@ -1236,6 +1818,7 @@
         }
 
         drawWaveform(t.waveform || []);
+        renderDiagnostics(t.diagnostics, t.ref_stats, t.bpm, t.bpm_confidence);
       } catch (_) {
         // Ignore transient polling failures during restart.
       }
