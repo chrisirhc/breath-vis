@@ -4,6 +4,7 @@ import logging
 import math
 import threading
 import time
+from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,14 @@ import numpy as np
 from .config import AppConfig, FilterConfig, RoiConfig, StreamConfig, save_config
 from .overlay import render_overlay
 from .processor import EulerianLumaProcessor, ProcessedFrame
+from .tuning import (
+    FROZEN_CLIP_TTL_SECONDS,
+    BufferedSample,
+    FrozenClip,
+    autotune_clip,
+    downscale_patch_if_large,
+    replay_clip,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -259,6 +268,11 @@ class StreamWorker:
             roi=self._config.roi,
             config=self._config.filter,
         )
+        self._ref_processor: EulerianLumaProcessor | None = (
+            EulerianLumaProcessor(roi=self._config.ref_roi, config=self._config.filter)
+            if self._config.ref_roi is not None
+            else None
+        )
 
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -274,6 +288,12 @@ class StreamWorker:
         self._fps_ema: float = 0.0
         self._frame_size: tuple[int, int] | None = None
         self._last_result: ProcessedFrame | None = None
+        self._last_ref_result: ProcessedFrame | None = None
+
+        # Ephemeral RAM-only 20s ROI ring buffer + optional frozen tuning snapshot.
+        self._ring_buffer: deque[BufferedSample] = deque(maxlen=220)
+        self._last_roi_bgr: np.ndarray | None = None
+        self._frozen_clip: FrozenClip | None = None
 
     @property
     def config(self) -> StreamConfig:
@@ -310,20 +330,101 @@ class StreamWorker:
         self,
         *,
         roi: RoiConfig | None = None,
+        ref_roi: RoiConfig | None = None,
+        clear_ref_roi: bool = False,
         filter_cfg: FilterConfig | None = None,
     ) -> StreamConfig:
         with self._lock:
+            roi_changed = roi is not None and roi != self._config.roi
+            ref_changed = False
             if roi is not None:
                 self._config.roi = roi
+            if clear_ref_roi:
+                if self._config.ref_roi is not None:
+                    ref_changed = True
+                self._config.ref_roi = None
+                self._ref_processor = None
+                self._last_ref_result = None
+            elif ref_roi is not None:
+                if ref_roi != self._config.ref_roi:
+                    ref_changed = True
+                self._config.ref_roi = ref_roi
+                if self._ref_processor is None:
+                    self._ref_processor = EulerianLumaProcessor(
+                        roi=ref_roi,
+                        config=filter_cfg or self._config.filter,
+                    )
+                else:
+                    self._ref_processor.update_config(roi=ref_roi, config=filter_cfg)
             if filter_cfg is not None:
                 self._config.filter = filter_cfg
+                if self._ref_processor is not None:
+                    self._ref_processor.update_config(config=filter_cfg)
             self._processor.update_config(roi=roi, config=filter_cfg)
+            if roi_changed or ref_changed:
+                self._ring_buffer.clear()
+                self._last_roi_bgr = None
             return self._config.model_copy(deep=True)
 
     def reset_filter(self) -> None:
         with self._lock:
             self._processor.reset()
             self._last_result = None
+            if self._ref_processor is not None:
+                self._ref_processor.reset()
+                self._last_ref_result = None
+
+    def freeze_clip(self) -> tuple[FrozenClip, dict[str, Any]]:
+        """Snapshot the live in-memory ROI ring buffer for instant replay/autotune."""
+        with self._lock:
+            if len(self._ring_buffer) < 10 or self._last_roi_bgr is None:
+                raise RuntimeError("Need at least ~1s of live video buffered before freezing")
+            clip = FrozenClip(
+                samples=list(self._ring_buffer),
+                preview_bgr=self._last_roi_bgr.copy(),
+                roi=self._config.roi.model_copy(deep=True),
+                ref_roi=(
+                    self._config.ref_roi.model_copy(deep=True)
+                    if self._config.ref_roi is not None
+                    else None
+                ),
+                created_monotonic=time.monotonic(),
+            )
+            self._frozen_clip = clip
+            cfg = self._config.filter.model_copy(deep=True)
+        rep = replay_clip(clip, cfg, include_preview=True)
+        return clip, rep
+
+    def clear_frozen_clip(self) -> None:
+        with self._lock:
+            self._frozen_clip = None
+
+    def _get_valid_frozen_clip(self) -> FrozenClip:
+        with self._lock:
+            clip = self._frozen_clip
+            if clip is None:
+                raise RuntimeError("No frozen tuning clip; click Freeze 20s first")
+            if (time.monotonic() - clip.created_monotonic) > FROZEN_CLIP_TTL_SECONDS:
+                self._frozen_clip = None
+                raise RuntimeError("Frozen clip expired; freeze a fresh clip to continue tuning")
+            return clip
+
+    def replay_frozen(self, filter_cfg: FilterConfig) -> dict[str, Any]:
+        clip = self._get_valid_frozen_clip()
+        return replay_clip(clip, filter_cfg, include_preview=True)
+
+    def autotune_frozen(self, base_cfg: FilterConfig | None = None) -> dict[str, Any]:
+        clip = self._get_valid_frozen_clip()
+        if base_cfg is None:
+            with self._lock:
+                base_cfg = self._config.filter.model_copy(deep=True)
+        candidates = autotune_clip(clip, base_cfg)
+        return {
+            "frames": len(clip.samples),
+            "duration_s": clip.duration_s,
+            "has_ref_roi": clip.ref_roi is not None,
+            "candidates": candidates,
+        }
 
     def health_snapshot(self) -> dict[str, Any]:
         """Non-mutating status snapshot for /healthz (does not start idle workers)."""
@@ -348,11 +449,33 @@ class StreamWorker:
         with self._lock:
             now = time.monotonic()
             res = self._last_result
+            ref_res = self._last_ref_result
             age = (
                 round(max(0.0, now - self._last_frame_monotonic), 2)
                 if self._last_frame_monotonic is not None
                 else None
             )
+            buf_s = (
+                round(max(0.0, self._ring_buffer[-1].timestamp - self._ring_buffer[0].timestamp), 1)
+                if len(self._ring_buffer) >= 2
+                else 0.0
+            )
+            if (
+                self._frozen_clip is not None
+                and (now - self._frozen_clip.created_monotonic) > FROZEN_CLIP_TTL_SECONDS
+            ):
+                self._frozen_clip = None
+
+            ref_stats: dict[str, Any] | None = None
+            if ref_res is not None and res is not None:
+                ref_stats = {
+                    "energy": round(ref_res.energy, 4),
+                    "band_p99": round(ref_res.band_p99, 4),
+                    "bpm": ref_res.bpm,
+                    "ratio_energy": round(res.energy / (ref_res.energy + 1e-6), 2),
+                    "ratio_p99": round(res.band_p99 / (ref_res.band_p99 + 1e-6), 2),
+                }
+
             return {
                 "stream": self.name,
                 "label": self._config.label or self.name,
@@ -371,6 +494,15 @@ class StreamWorker:
                 "coherence": round(res.coherence, 3) if res else 0.0,
                 "motion_metric": round(res.motion_metric, 3) if res else 0.0,
                 "gross_motion": bool(res.gross_motion) if res else False,
+                "diagnostics": res.diagnostics.to_dict() if res else None,
+                "ref_stats": ref_stats,
+                "buffer_seconds": buf_s,
+                "buffer_frames": len(self._ring_buffer),
+                "frozen": {
+                    "active": self._frozen_clip is not None,
+                    "frames": len(self._frozen_clip.samples) if self._frozen_clip else 0,
+                    "duration_s": self._frozen_clip.duration_s if self._frozen_clip else 0.0,
+                },
                 "waveform": self._processor.get_waveform(max_points=240),
             }
 
@@ -492,6 +624,30 @@ class StreamWorker:
                             raw.timestamp,
                             is_keyframe=raw.is_keyframe,
                         )
+                        ref_result: ProcessedFrame | None = None
+                        ref_u8_sample: np.ndarray | None = None
+                        if self._ref_processor is not None:
+                            ref_result = self._ref_processor.process(
+                                raw.luma,
+                                raw.timestamp,
+                                is_keyframe=raw.is_keyframe,
+                            )
+                            rx0, ry0, rx1, ry1 = ref_result.roi_pixels
+                            ref_u8_sample = downscale_patch_if_large(raw.luma[ry0:ry1, rx0:rx1])
+
+                        x0, y0, x1, y1 = result.roi_pixels
+                        global_median = float(np.median(raw.luma[::8, ::8]))
+                        self._ring_buffer.append(
+                            BufferedSample(
+                                roi_u8=downscale_patch_if_large(raw.luma[y0:y1, x0:x1]),
+                                global_median=global_median,
+                                timestamp=raw.timestamp,
+                                is_keyframe=raw.is_keyframe,
+                                ref_u8=ref_u8_sample,
+                            )
+                        )
+                        self._last_roi_bgr = downscale_patch_if_large(raw.bgr[y0:y1, x0:x1])
+
                         filter_cfg = self._config.filter
                         waveform = (
                             self._processor.get_waveform(max_points=160)
@@ -507,8 +663,16 @@ class StreamWorker:
                             )
                         self._frame_size = (raw.bgr.shape[1], raw.bgr.shape[0])
                         self._last_result = result
+                        self._last_ref_result = ref_result
+                        ref_roi_pixels = ref_result.roi_pixels if ref_result is not None else None
 
-                    rendered = render_overlay(raw.bgr, result, filter_cfg, waveform=waveform)
+                    rendered = render_overlay(
+                        raw.bgr,
+                        result,
+                        filter_cfg,
+                        waveform=waveform,
+                        ref_roi_pixels=ref_roi_pixels,
+                    )
                     if rendered.shape[1] > self._max_output_width:
                         scale = self._max_output_width / float(rendered.shape[1])
                         new_h = max(16, int(round(rendered.shape[0] * scale)))
@@ -555,7 +719,12 @@ class StreamWorker:
             self._fps_ema = 0.0
             self._latest_jpeg = None
             self._last_result = None
+            self._last_ref_result = None
+            self._ring_buffer.clear()
+            self._last_roi_bgr = None
             self._processor.reset()
+            if self._ref_processor is not None:
+                self._ref_processor.reset()
             self._frame_cond.notify_all()
 
 
@@ -587,6 +756,7 @@ class StreamManager:
                     "name": name,
                     "label": cfg.label or name,
                     "roi": cfg.roi.model_dump(),
+                    "ref_roi": cfg.ref_roi.model_dump() if cfg.ref_roi is not None else None,
                     "filter": cfg.filter.model_dump(),
                 }
             )

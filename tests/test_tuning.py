@@ -1,0 +1,165 @@
+from __future__ import annotations
+
+import base64
+import math
+import time
+
+import cv2
+import numpy as np
+from fastapi.testclient import TestClient
+
+from breath_vis.config import AppConfig, FilterConfig, RoiConfig, ServerConfig, StreamConfig
+from breath_vis.server import create_app
+from breath_vis.tuning import BufferedSample, FrozenClip, autotune_clip, replay_clip
+
+
+def _make_synthetic_clip(duration_s: float = 16.0, fps: float = 10.0) -> FrozenClip:
+    """Create a 16s in-memory FrozenClip with a 24 BPM chest patch + quiet ref corner."""
+    rng = np.random.default_rng(17)
+    h, w = 120, 160
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    base = np.full((h, w), 80.0, dtype=np.float32)
+    patch = np.exp(-(((xx - w * 0.5) ** 2) / 26.0**2 + ((yy - h * 0.5) ** 2) / 22.0**2))
+
+    ref_h, ref_w = 60, 60
+    ref_base = np.full((ref_h, ref_w), 75.0, dtype=np.float32)
+
+    samples: list[BufferedSample] = []
+    n_frames = int(round(duration_s * fps))
+    last_u8 = None
+    for i in range(n_frames):
+        t = i / fps
+        mod = 4.2 * patch * math.sin(2.0 * math.pi * 0.40 * t)
+        noise = rng.normal(0.0, 0.8, size=(h, w)).astype(np.float32)
+        roi_u8 = np.clip(base + mod + noise, 0, 255).astype(np.uint8)
+        ref_noise = rng.normal(0.0, 0.6, size=(ref_h, ref_w)).astype(np.float32)
+        ref_u8 = np.clip(ref_base + ref_noise, 0, 255).astype(np.uint8)
+        last_u8 = roi_u8
+        samples.append(
+            BufferedSample(
+                roi_u8=roi_u8,
+                global_median=80.0,
+                timestamp=t,
+                is_keyframe=(i % 10 == 0),
+                ref_u8=ref_u8,
+            )
+        )
+
+    assert last_u8 is not None
+    preview_bgr = cv2.cvtColor(last_u8, cv2.COLOR_GRAY2BGR)
+    return FrozenClip(
+        samples=samples,
+        preview_bgr=preview_bgr,
+        roi=RoiConfig(x=0.3, y=0.3, w=0.25, h=0.25),
+        ref_roi=RoiConfig(x=0.05, y=0.05, w=0.1, h=0.1),
+        created_monotonic=time.monotonic(),
+    )
+
+
+def test_replay_clip_returns_bpm_diagnostics_ref_stats_and_preview() -> None:
+    clip = _make_synthetic_clip(duration_s=16.0)
+    cfg = FilterConfig(pyramid_level=0, low_hz=0.20, high_hz=0.85, gain=45.0, noise_floor=0.18)
+
+    rep = replay_clip(clip, cfg, include_preview=True)
+    assert rep["frames"] == 160
+    assert rep["bpm"] is not None
+    assert 21.5 <= rep["bpm"] <= 26.5
+    assert rep["bpm_lock_pct"] >= 60.0
+
+    diag = rep["diagnostics"]
+    assert diag["reject_reason"] == "ok"
+    assert len(diag["gates"]) == 7
+    assert all(g["passed"] for g in diag["gates"])
+    assert len(diag["spectrum"]["freqs"]) > 10
+
+    ref = rep["ref_stats"]
+    assert ref is not None
+    assert ref["false_bpm_ticks"] == 0
+    assert ref["ratio_p99"] > 1.5
+
+    assert rep["preview_jpeg_b64"] is not None
+    decoded = base64.b64decode(rep["preview_jpeg_b64"])
+    assert decoded[:2] == b"\xff\xd8"
+
+
+def test_autotune_clip_ranks_presets_cleanly() -> None:
+    clip = _make_synthetic_clip(duration_s=15.0)
+    base = FilterConfig(pyramid_level=1, low_hz=0.20, high_hz=0.85)
+    ranked = autotune_clip(clip, base)
+    assert 1 <= len(ranked) <= 6
+    # Scores must be sorted descending and top candidate must detect ~24 BPM with 0 ref false BPMs
+    scores = [r["score"] for r in ranked]
+    assert scores == sorted(scores, reverse=True)
+    top = ranked[0]
+    assert top["bpm"] is not None
+    assert 21.0 <= top["bpm"] <= 27.0
+    assert top["ref_stats"]["false_bpm_ticks"] == 0
+
+
+def test_tuning_api_freeze_replay_autotune_and_ref_roi_lifecycle() -> None:
+    cfg = AppConfig(
+        server=ServerConfig(idle_shutdown_seconds=5.0),
+        streams={
+            "camera_b": StreamConfig(
+                url="synthetic://breathing?bpm=24&fps=20&width=240&height=160",
+                label="Camera B",
+                roi=RoiConfig(x=0.25, y=0.20, w=0.50, h=0.60),
+            )
+        },
+    )
+    app = create_app(cfg)
+
+    with TestClient(app) as client:
+        # Before freezing, replay returns 409
+        r409 = client.post(
+            "/api/streams/camera_b/tuning/replay",
+            json=FilterConfig().model_dump(),
+        )
+        assert r409.status_code == 409
+
+        # Set and clear ref_roi via PATCH
+        r_ref = client.patch(
+            "/api/streams/camera_b/config",
+            json={"ref_roi": {"x": 0.05, "y": 0.05, "w": 0.12, "h": 0.12}},
+        )
+        assert r_ref.status_code == 200
+        assert r_ref.json()["ref_roi"]["x"] == 0.05
+
+        # Wake worker via snapshot and wait ~0.8s so >= 12 frames enter ring buffer
+        assert client.get("/stream/camera_b/snapshot.jpg").status_code == 200
+        time.sleep(0.8)
+
+        # Freeze clip, replay with different gain, run autotune, and clear freeze
+        frz = client.post("/api/streams/camera_b/tuning/freeze")
+        assert frz.status_code == 200
+        frz_json = frz.json()
+        assert frz_json["status"] == "frozen"
+        assert frz_json["frames"] >= 10
+        assert frz_json["has_ref_roi"] is True
+        assert frz_json["replay"]["preview_jpeg_b64"] is not None
+
+        rep = client.post(
+            "/api/streams/camera_b/tuning/replay",
+            json=FilterConfig(pyramid_level=0, gain=60.0).model_dump(),
+        )
+        assert rep.status_code == 200
+        assert rep.json()["frames"] == frz_json["frames"]
+
+        auto = client.post(
+            "/api/streams/camera_b/tuning/autotune",
+            json=FilterConfig().model_dump(),
+        )
+        assert auto.status_code == 200
+        assert len(auto.json()["candidates"]) >= 1
+
+        unfrz = client.delete("/api/streams/camera_b/tuning/freeze")
+        assert unfrz.status_code == 200
+        assert unfrz.json()["status"] == "live"
+
+        # Clear ref_roi works cleanly
+        r_clr = client.patch(
+            "/api/streams/camera_b/config",
+            json={"clear_ref_roi": True},
+        )
+        assert r_clr.status_code == 200
+        assert r_clr.json()["ref_roi"] is None

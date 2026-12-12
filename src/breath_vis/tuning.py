@@ -1,0 +1,306 @@
+from __future__ import annotations
+
+import base64
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import cv2
+import numpy as np
+
+from .config import FilterConfig, RoiConfig
+from .overlay import render_overlay
+from .processor import EulerianLumaProcessor, ProcessedFrame
+
+MAX_BUFFER_WIDTH = 640
+FROZEN_CLIP_TTL_SECONDS = 600.0
+
+
+@dataclass(slots=True)
+class BufferedSample:
+    """One in-memory cropped ROI luma frame for zero-disk 20s replay tuning."""
+
+    roi_u8: np.ndarray
+    global_median: float
+    timestamp: float
+    is_keyframe: bool
+    ref_u8: np.ndarray | None = None
+
+
+@dataclass(slots=True)
+class FrozenClip:
+    """Immutable in-memory snapshot of up to ~20s of ROI frames for instant replay."""
+
+    samples: list[BufferedSample]
+    preview_bgr: np.ndarray
+    roi: RoiConfig
+    ref_roi: RoiConfig | None
+    created_monotonic: float
+
+    @property
+    def duration_s(self) -> float:
+        if len(self.samples) < 2:
+            return 0.0
+        return round(max(0.0, self.samples[-1].timestamp - self.samples[0].timestamp), 2)
+
+
+def downscale_patch_if_large(patch_u8: np.ndarray, max_width: int = MAX_BUFFER_WIDTH) -> np.ndarray:
+    """Keep tight chest ROIs 1:1 while bounding full-frame ring-buffer RAM."""
+    h, w = patch_u8.shape[:2]
+    if w <= max_width:
+        return patch_u8.copy()
+    scale = max_width / float(w)
+    new_h = max(16, int(round(h * scale)))
+    return cv2.resize(patch_u8, (max_width, new_h), interpolation=cv2.INTER_AREA)
+
+
+def replay_clip(
+    clip: FrozenClip,
+    config: FilterConfig,
+    *,
+    include_preview: bool = True,
+) -> dict[str, Any]:
+    """Re-run EulerianLumaProcessor over a frozen in-memory clip in ~100ms."""
+    if len(clip.samples) < 2:
+        raise ValueError("Frozen clip has fewer than 2 frames")
+
+    proc = EulerianLumaProcessor(roi=clip.roi, config=config)
+    has_ref = clip.ref_roi is not None and all(s.ref_u8 is not None for s in clip.samples)
+    ref_proc = EulerianLumaProcessor(roi=clip.ref_roi, config=config) if has_ref else None
+
+    t0 = clip.samples[0].timestamp
+    last_res: ProcessedFrame | None = None
+    peak_res: ProcessedFrame | None = None
+    peak_energy = -1.0
+
+    post_warmup_ticks = 0
+    valid_bpms: list[float] = []
+    energies: list[float] = []
+
+    ref_energies: list[float] = []
+    ref_p99s: list[float] = []
+    ref_false_bpms = 0
+    last_ref_res: ProcessedFrame | None = None
+
+    for idx, sample in enumerate(clip.samples):
+        res = proc.process_patch(
+            sample.roi_u8,
+            sample.global_median,
+            sample.timestamp,
+            is_keyframe=sample.is_keyframe,
+        )
+        last_res = res
+        elapsed = sample.timestamp - t0
+        if elapsed >= 3.0:
+            energies.append(res.energy)
+            if not res.gross_motion and res.energy > peak_energy:
+                peak_energy = res.energy
+                peak_res = res
+        if elapsed >= 10.0 and idx % 5 == 0:
+            post_warmup_ticks += 1
+            if res.bpm is not None:
+                valid_bpms.append(res.bpm)
+
+        if ref_proc is not None and sample.ref_u8 is not None:
+            r_ref = ref_proc.process_patch(
+                sample.ref_u8,
+                sample.global_median,
+                sample.timestamp,
+                is_keyframe=sample.is_keyframe,
+            )
+            last_ref_res = r_ref
+            if elapsed >= 3.0:
+                ref_energies.append(r_ref.energy)
+                ref_p99s.append(r_ref.band_p99)
+            if elapsed >= 10.0 and idx % 5 == 0 and r_ref.bpm is not None:
+                ref_false_bpms += 1
+
+    assert last_res is not None
+    render_res = peak_res or last_res
+    preview_bgr = clip.preview_bgr
+    ph, pw = preview_bgr.shape[:2]
+    render_frame = ProcessedFrame(
+        band=render_res.band,
+        roi_pixels=(0, 0, pw, ph),
+        signal=render_res.signal,
+        energy=render_res.energy,
+        band_p99=last_res.band_p99,
+        noise_sigma=last_res.noise_sigma,
+        coherence=last_res.coherence,
+        motion_metric=render_res.motion_metric,
+        gross_motion=render_res.gross_motion,
+        bpm=last_res.bpm,
+        bpm_confidence=last_res.bpm_confidence,
+        dt=render_res.dt,
+        diagnostics=last_res.diagnostics,
+    )
+    rendered = render_overlay(
+        preview_bgr,
+        render_frame,
+        config.model_copy(update={"show_roi_box": False, "show_hud": False}),
+    )
+    diff = np.abs(rendered.astype(np.int16) - preview_bgr.astype(np.int16)).max(axis=2)
+    lit_pct = round(float(np.mean(diff > 10)) * 100.0, 1)
+
+    preview_b64: str | None = None
+    if include_preview:
+        out_img = rendered
+        if out_img.shape[1] > 480:
+            scale = 480.0 / float(out_img.shape[1])
+            out_img = cv2.resize(
+                out_img,
+                (480, max(16, int(round(out_img.shape[0] * scale)))),
+                interpolation=cv2.INTER_AREA,
+            )
+        ok, buf = cv2.imencode(".jpg", out_img, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+        if ok:
+            preview_b64 = base64.b64encode(buf.tobytes()).decode("ascii")
+
+    bpm_lock_pct = (
+        round((len(valid_bpms) / float(post_warmup_ticks)) * 100.0, 1)
+        if post_warmup_ticks > 0
+        else 0.0
+    )
+    bpm_std = round(float(np.std(valid_bpms)), 2) if len(valid_bpms) >= 2 else 0.0
+    mean_energy = float(np.mean(energies)) if energies else last_res.energy
+
+    ref_stats: dict[str, Any] | None = None
+    if last_ref_res is not None:
+        ref_e = float(np.mean(ref_energies)) if ref_energies else last_ref_res.energy
+        ref_p99 = float(np.mean(ref_p99s)) if ref_p99s else last_ref_res.band_p99
+        ref_stats = {
+            "energy": round(ref_e, 4),
+            "band_p99": round(ref_p99, 4),
+            "bpm": last_ref_res.bpm,
+            "false_bpm_ticks": ref_false_bpms,
+            "ratio_energy": round(mean_energy / (ref_e + 1e-6), 2),
+            "ratio_p99": round(last_res.band_p99 / (ref_p99 + 1e-6), 2),
+        }
+
+    return {
+        "frames": len(clip.samples),
+        "duration_s": clip.duration_s,
+        "bpm": last_res.bpm,
+        "bpm_confidence": last_res.bpm_confidence,
+        "bpm_lock_pct": bpm_lock_pct,
+        "bpm_std": bpm_std,
+        "energy": round(mean_energy, 4),
+        "band_p99": round(last_res.band_p99, 4),
+        "noise_sigma": round(last_res.noise_sigma, 4),
+        "coherence": last_res.coherence,
+        "lit_pct": lit_pct,
+        "diagnostics": last_res.diagnostics.to_dict(),
+        "waveform": proc.get_waveform(max_points=240),
+        "ref_stats": ref_stats,
+        "preview_jpeg_b64": preview_b64,
+    }
+
+
+def _extract_gate_value(diagnostics: dict[str, Any], gate_id: str, default: float = 0.0) -> float:
+    for gate in diagnostics.get("gates", []):
+        if gate.get("id") == gate_id:
+            try:
+                return float(gate["value"])
+            except (TypeError, ValueError):
+                return default
+    return default
+
+
+def _score_replay(res: dict[str, Any]) -> float:
+    diag = res["diagnostics"]
+    snr = _extract_gate_value(diag, "snr", 0.0)
+    lobe = _extract_gate_value(diag, "lobe_purity", 0.0)
+    sub = _extract_gate_value(diag, "sub_drift", 1.0)
+
+    score = 0.0
+    score += 55.0 * (res["bpm_lock_pct"] / 100.0)
+    score -= min(20.0, 2.5 * res["bpm_std"])
+    score += 10.0 * min(3.0, math.log10(max(1.0, snr + 1.0)))
+    score += 20.0 * lobe
+    if sub > 0.55:
+        score -= 12.0
+    lit = res["lit_pct"]
+    if 2.0 <= lit <= 35.0:
+        score += 8.0
+    elif lit > 60.0:
+        score -= 10.0
+
+    ref = res.get("ref_stats")
+    if ref is not None:
+        if ref["false_bpm_ticks"] > 0:
+            score -= 60.0
+        score += 10.0 * min(3.0, max(-1.0, ref["ratio_p99"] - 1.0))
+
+    return round(score, 1)
+
+
+def autotune_clip(
+    clip: FrozenClip,
+    base_config: FilterConfig,
+) -> list[dict[str, Any]]:
+    """Evaluate a bounded grid of filter presets on the frozen 20s clip and rank them."""
+    patch_w = clip.samples[0].roi_u8.shape[1]
+    pyr_levels = [0, 1] if patch_w <= 300 else [0, 1, 2]
+
+    candidates: list[tuple[str, FilterConfig]] = [("Current", base_config)]
+    seen: set[tuple[Any, ...]] = {
+        (
+            base_config.pyramid_level,
+            base_config.low_hz,
+            base_config.high_hz,
+            base_config.spatial_blur_ksize,
+            base_config.keyframe_damp,
+        )
+    }
+
+    grid_specs: list[tuple[int, float, float, int, float]] = []
+    for lvl in pyr_levels:
+        grid_specs.append((lvl, 0.20, 0.75, 5, 0.0))
+        grid_specs.append((lvl, 0.20, 0.85, 5, 0.0))
+        grid_specs.append((lvl, 0.20, 1.00, 5, 0.0))
+        grid_specs.append((lvl, 0.22, 0.85, 3, 0.0))
+        grid_specs.append((lvl, 0.22, 0.85, 7, 0.0))
+    # One damped variant for streams where I-frame flicker is stronger than motion.
+    grid_specs.append((pyr_levels[0], 0.20, 0.85, 5, 0.4))
+
+    for lvl, lo, hi, blur, damp in grid_specs:
+        key = (lvl, lo, hi, blur, damp)
+        if key in seen:
+            continue
+        seen.add(key)
+        cfg = base_config.model_copy(
+            update={
+                "pyramid_level": lvl,
+                "low_hz": lo,
+                "high_hz": hi,
+                "spatial_blur_ksize": blur,
+                "keyframe_damp": damp,
+            }
+        )
+        damp_tag = f" damp={damp:.1f}" if damp > 0 else ""
+        label = f"L{lvl} {lo:.2f}-{hi:.2f}Hz blur={blur}{damp_tag}"
+        candidates.append((label, cfg))
+
+    results: list[dict[str, Any]] = []
+    for label, cfg in candidates:
+        rep = replay_clip(clip, cfg, include_preview=False)
+        diag = rep["diagnostics"]
+        results.append(
+            {
+                "label": label,
+                "score": _score_replay(rep),
+                "bpm": rep["bpm"],
+                "candidate_bpm": diag.get("candidate_bpm"),
+                "bpm_lock_pct": rep["bpm_lock_pct"],
+                "bpm_std": rep["bpm_std"],
+                "snr": _extract_gate_value(diag, "snr", 0.0),
+                "lobe_purity": _extract_gate_value(diag, "lobe_purity", 0.0),
+                "lit_pct": rep["lit_pct"],
+                "reject_reason": diag.get("reject_reason"),
+                "ref_stats": rep["ref_stats"],
+                "filter": cfg.model_dump(mode="json"),
+            }
+        )
+
+    results.sort(key=lambda item: item["score"], reverse=True)
+    return results[:6]

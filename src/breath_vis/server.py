@@ -8,7 +8,7 @@ import anyio
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
-from .config import AppConfig, StreamUpdate
+from .config import AppConfig, FilterConfig, StreamUpdate
 from .ingest import StreamManager, TooManyViewersError, format_mjpeg_chunk
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -67,6 +67,7 @@ def create_app(
                 "name": name,
                 "label": cfg.label or name,
                 "roi": cfg.roi.model_dump(),
+                "ref_roi": cfg.ref_roi.model_dump() if cfg.ref_roi is not None else None,
                 "filter": cfg.filter.model_dump(),
             },
             headers=_NO_STORE,
@@ -77,12 +78,18 @@ def create_app(
         worker = manager.get_worker(name)
         if worker is None:
             raise HTTPException(status_code=404, detail=f"Unknown stream: {name}")
-        cfg = worker.update_config(roi=patch.roi, filter_cfg=patch.filter)
+        cfg = worker.update_config(
+            roi=patch.roi,
+            ref_roi=patch.ref_roi,
+            clear_ref_roi=patch.clear_ref_roi,
+            filter_cfg=patch.filter,
+        )
         return JSONResponse(
             content={
                 "name": name,
                 "label": cfg.label or name,
                 "roi": cfg.roi.model_dump(),
+                "ref_roi": cfg.ref_roi.model_dump() if cfg.ref_roi is not None else None,
                 "filter": cfg.filter.model_dump(),
             },
             headers=_NO_STORE,
@@ -102,6 +109,56 @@ def create_app(
         if worker is None:
             raise HTTPException(status_code=404, detail=f"Unknown stream: {name}")
         return JSONResponse(content=worker.get_telemetry(), headers=_NO_STORE)
+
+    @app.post("/api/streams/{name}/tuning/freeze")
+    def freeze_tuning_clip(name: str) -> JSONResponse:
+        worker = manager.get_worker(name)
+        if worker is None:
+            raise HTTPException(status_code=404, detail=f"Unknown stream: {name}")
+        try:
+            clip, initial_replay = worker.freeze_clip()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return JSONResponse(
+            content={
+                "status": "frozen",
+                "frames": len(clip.samples),
+                "duration_s": clip.duration_s,
+                "has_ref_roi": clip.ref_roi is not None,
+                "replay": initial_replay,
+            },
+            headers=_NO_STORE,
+        )
+
+    @app.delete("/api/streams/{name}/tuning/freeze")
+    def unfreeze_tuning_clip(name: str) -> JSONResponse:
+        worker = manager.get_worker(name)
+        if worker is None:
+            raise HTTPException(status_code=404, detail=f"Unknown stream: {name}")
+        worker.clear_frozen_clip()
+        return JSONResponse(content={"status": "live"}, headers=_NO_STORE)
+
+    @app.post("/api/streams/{name}/tuning/replay")
+    def replay_tuning_clip(name: str, filter_cfg: FilterConfig) -> JSONResponse:
+        worker = manager.get_worker(name)
+        if worker is None:
+            raise HTTPException(status_code=404, detail=f"Unknown stream: {name}")
+        try:
+            rep = worker.replay_frozen(filter_cfg)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return JSONResponse(content=rep, headers=_NO_STORE)
+
+    @app.post("/api/streams/{name}/tuning/autotune")
+    def autotune_tuning_clip(name: str, filter_cfg: FilterConfig | None = None) -> JSONResponse:
+        worker = manager.get_worker(name)
+        if worker is None:
+            raise HTTPException(status_code=404, detail=f"Unknown stream: {name}")
+        try:
+            res = worker.autotune_frozen(filter_cfg)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return JSONResponse(content=res, headers=_NO_STORE)
 
     @app.post("/api/config/save")
     def persist_config() -> JSONResponse:
