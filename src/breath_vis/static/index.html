@@ -571,7 +571,7 @@
             <div class="frozen-meta">
               <div style="color:var(--amber);font-weight:600;">Frozen Replay Mode &mdash; adjust sliders for ~100ms instant feedback</div>
               <div id="frozen-stats" class="frozen-stats"></div>
-              <div id="frozen-hint" style="font-size:11px;">Peak-motion ROI frame shown at left. Click <strong>Auto-Suggest</strong> to sweep presets, or <strong>Resume Live</strong> to discard the RAM clip.</div>
+              <div id="frozen-hint" style="font-size:11px;">The main viewer above loops your recorded 20s ROI with live overlay updates (peak frame at left). Click <strong>Auto-Suggest</strong> to sweep presets, or <strong>Resume Live</strong> to discard the RAM clip.</div>
             </div>
           </div>
 
@@ -775,7 +775,11 @@
       if (!state.current) return;
       state.lastImgRefreshMs = Date.now();
       state.stalePolls = 0;
-      streamImg.src = `/stream/${encodeURIComponent(state.current)}.mjpg?t=${state.lastImgRefreshMs}`;
+      if (state.frozen) {
+        streamImg.src = `/stream/${encodeURIComponent(state.current)}/frozen.mjpg?t=${state.lastImgRefreshMs}`;
+      } else {
+        streamImg.src = `/stream/${encodeURIComponent(state.current)}.mjpg?t=${state.lastImgRefreshMs}`;
+      }
     }
 
     function stopStreamImage() {
@@ -1027,7 +1031,7 @@
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden") {
         stopStreamImage();
-      } else if (document.visibilityState === "visible" && state.current && !state.frozen) {
+      } else if (document.visibilityState === "visible" && state.current) {
         refreshStreamImage();
       }
     });
@@ -1514,8 +1518,8 @@
         const data = await resp.json();
         state.frozen = true;
         state.frozenDuration = Number(data.duration_s || 0);
-        // Pause live MJPEG while tuning the frozen RAM clip so server RTSP stays idle.
-        stopStreamImage();
+        // Switch main viewer to the RAM-only looping 20s replay stream (live RTSP idles out).
+        refreshStreamImage();
         $("diag-body").classList.remove("collapsed");
         $("btn-toggle-diag").textContent = "Hide";
         updateFreezeUi();

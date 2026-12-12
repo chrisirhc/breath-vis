@@ -24,6 +24,7 @@ from .tuning import (
     FrozenClip,
     autotune_clip,
     downscale_patch_if_large,
+    render_frozen_playback_frame,
     replay_clip,
 )
 
@@ -293,6 +294,7 @@ class StreamWorker:
         # Ephemeral RAM-only 20s ROI ring buffer + optional frozen tuning snapshot.
         self._ring_buffer: deque[BufferedSample] = deque(maxlen=220)
         self._last_roi_bgr: np.ndarray | None = None
+        self._last_full_bgr: np.ndarray | None = None
         self._frozen_clip: FrozenClip | None = None
 
     @property
@@ -364,6 +366,7 @@ class StreamWorker:
             if roi_changed or ref_changed:
                 self._ring_buffer.clear()
                 self._last_roi_bgr = None
+                self._last_full_bgr = None
             return self._config.model_copy(deep=True)
 
     def reset_filter(self) -> None:
@@ -382,6 +385,9 @@ class StreamWorker:
             clip = FrozenClip(
                 samples=list(self._ring_buffer),
                 preview_bgr=self._last_roi_bgr.copy(),
+                full_frame_bgr=(
+                    self._last_full_bgr.copy() if self._last_full_bgr is not None else None
+                ),
                 roi=self._config.roi.model_copy(deep=True),
                 ref_roi=(
                     self._config.ref_roi.model_copy(deep=True)
@@ -392,7 +398,7 @@ class StreamWorker:
             )
             self._frozen_clip = clip
             cfg = self._config.filter.model_copy(deep=True)
-        rep = replay_clip(clip, cfg, include_preview=True)
+        rep = replay_clip(clip, cfg, include_preview=True, store_for_playback=True)
         return clip, rep
 
     def clear_frozen_clip(self) -> None:
@@ -411,7 +417,23 @@ class StreamWorker:
 
     def replay_frozen(self, filter_cfg: FilterConfig) -> dict[str, Any]:
         clip = self._get_valid_frozen_clip()
-        return replay_clip(clip, filter_cfg, include_preview=True)
+        return replay_clip(clip, filter_cfg, include_preview=True, store_for_playback=True)
+
+    def render_frozen_frame(self, index: int) -> tuple[bytes | None, float]:
+        """Render frame `index` of the active frozen clip and return (jpeg, delay_s)."""
+        clip = self._get_valid_frozen_clip()
+        n = len(clip.samples)
+        if n == 0:
+            return None, 0.1
+        idx = index % n
+        nxt = (idx + 1) % n
+        if nxt > idx:
+            dt_step = clip.samples[nxt].timestamp - clip.samples[idx].timestamp
+            delay = float(np.clip(dt_step, 0.04, 0.25))
+        else:
+            delay = 0.12
+        jpeg = render_frozen_playback_frame(clip, idx, jpeg_quality=self._jpeg_quality)
+        return jpeg, delay
 
     def autotune_frozen(self, base_cfg: FilterConfig | None = None) -> dict[str, Any]:
         clip = self._get_valid_frozen_clip()
@@ -647,6 +669,9 @@ class StreamWorker:
                             )
                         )
                         self._last_roi_bgr = downscale_patch_if_large(raw.bgr[y0:y1, x0:x1])
+                        self._last_full_bgr = downscale_patch_if_large(
+                            raw.bgr, max_width=self._max_output_width
+                        )
 
                         filter_cfg = self._config.filter
                         waveform = (
@@ -722,6 +747,7 @@ class StreamWorker:
             self._last_ref_result = None
             self._ring_buffer.clear()
             self._last_roi_bgr = None
+            self._last_full_bgr = None
             self._processor.reset()
             if self._ref_processor is not None:
                 self._ref_processor.reset()

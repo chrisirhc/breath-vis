@@ -202,6 +202,40 @@ def create_app(
             headers=_NO_STORE,
         )
 
+    @app.get("/stream/{name}/frozen.mjpg")
+    async def stream_frozen_mjpeg(name: str, request: Request) -> StreamingResponse:
+        worker = manager.get_worker(name)
+        if worker is None:
+            raise HTTPException(status_code=404, detail=f"Unknown stream: {name}")
+        try:
+            first_jpeg, _ = await anyio.to_thread.run_sync(worker.render_frozen_frame, 0)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if first_jpeg is None:
+            raise HTTPException(status_code=409, detail="No frozen replay frames available")
+
+        async def _frozen_chunks() -> AsyncIterator[bytes]:
+            yield format_mjpeg_chunk(first_jpeg)
+            idx = 1
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    jpeg, delay = await anyio.to_thread.run_sync(worker.render_frozen_frame, idx)
+                except RuntimeError:
+                    break
+                if jpeg is None:
+                    break
+                yield format_mjpeg_chunk(jpeg)
+                idx += 1
+                await anyio.sleep(delay)
+
+        return StreamingResponse(
+            _frozen_chunks(),
+            media_type="multipart/x-mixed-replace; boundary=frame",
+            headers=_NO_STORE,
+        )
+
     @app.get("/stream/{name}/snapshot.jpg")
     def stream_snapshot(name: str) -> Response:
         worker = manager.get_worker(name)
