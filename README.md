@@ -47,4 +47,4 @@ uv run --locked pytest -q
 uv run --locked ruff check .
 ```
 
-Read [selected development exchanges with Antigravity](docs/development-transcript.md) for the reasoning behind the filter and tuning controls.
+Read the [development transcript with Antigravity](docs/development-transcript.md). It preserves the original conversation in order, with sensitive text masked.
