@@ -2,11 +2,24 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
+from breath_vis.__main__ import main
 from breath_vis.config import AppConfig, RoiConfig, ServerConfig, StreamConfig, load_config
 from breath_vis.server import create_app
+
+
+def test_demo_port_precedence() -> None:
+    with patch.dict("os.environ", {}, clear=True), patch("uvicorn.run") as run:
+        main(["--demo"])
+        assert run.call_args.kwargs["port"] == 8092
+        with patch.dict("os.environ", {"BREATH_VIS_PORT": "9090"}):
+            main(["--demo"])
+            assert run.call_args.kwargs["port"] == 9090
+            main(["--demo", "--port", "9091"])
+            assert run.call_args.kwargs["port"] == 9091
 
 
 def _demo_config() -> AppConfig:
