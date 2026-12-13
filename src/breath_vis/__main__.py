@@ -74,7 +74,7 @@ def main(argv: list[str] | None = None) -> None:
         app_config = AppConfig.default_demo()
 
     host = args.host or os.environ.get("BREATH_VIS_HOST") or app_config.server.host
-    port = args.port or int(os.environ.get("BREATH_VIS_PORT", "0") or app_config.server.port)
+    port = args.port or int(os.environ.get("BREATH_VIS_PORT") or app_config.server.port)
 
     app = create_app(app_config, config_path=config_path)
     uvicorn.run(app, host=host, port=port, log_level="info")
