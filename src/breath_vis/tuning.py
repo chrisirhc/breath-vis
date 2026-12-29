@@ -230,7 +230,7 @@ def _score_replay(res: dict[str, Any]) -> float:
     score -= min(20.0, 2.5 * res["bpm_std"])
     score += 10.0 * min(3.0, math.log10(max(1.0, snr + 1.0)))
     score += 20.0 * lobe
-    if sub > 0.55:
+    if sub > 0.45:
         score -= 12.0
     lit = res["lit_pct"]
     if 2.0 <= lit <= 35.0:

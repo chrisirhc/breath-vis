@@ -189,3 +189,75 @@ def test_empty_crib_noise_and_slow_drift_report_no_bpm() -> None:
             false_bpms.append(res.bpm)
 
     assert false_bpms == []
+
+
+def test_rejects_1hz_keyframe_quantization_shimmer_without_damping() -> None:
+    """1.0 Hz H.264 I-frame macroblock re-quantization must not fabricate a 20-25 BPM lock."""
+    rng = np.random.default_rng(11)
+    base = np.full((240, 320), 115.0, dtype=np.float32)
+
+    proc = EulerianLumaProcessor(
+        roi=RoiConfig(x=0.20, y=0.20, w=0.60, h=0.60),
+        config=FilterConfig(
+            pyramid_level=1,
+            low_hz=0.20,
+            high_hz=0.85,
+            keyframe_damp=0.0,
+            spatial_blur_ksize=5,
+        ),
+    )
+
+    gop_blocks = np.zeros_like(base)
+    false_bpms: list[float] = []
+    for i in range(200):
+        t = i / 10.0
+        is_kf = i % 10 == 0
+        if is_kf:
+            coarse = rng.normal(0.0, 1.8, size=(30, 40)).astype(np.float32)
+            gop_blocks = np.repeat(np.repeat(coarse, 8, axis=0), 8, axis=1)
+        frame = np.clip(
+            base + gop_blocks + rng.normal(0.0, 0.2, size=base.shape), 0, 255
+        ).astype(np.uint8)
+        res = proc.process(frame, t, is_keyframe=is_kf)
+        if res.bpm is not None:
+            false_bpms.append(res.bpm)
+
+    assert false_bpms == []
+
+
+def test_detects_faint_breathing_over_1hz_keyframe_shimmer() -> None:
+    """Whitened spectral gating should still lock onto faint breathing over 1.0 Hz GOP shimmer."""
+    rng = np.random.default_rng(11)
+    base, pos_patch, neg_patch = _make_scene()
+    pattern = 1.2 * pos_patch - 0.6 * neg_patch
+
+    proc = EulerianLumaProcessor(
+        roi=RoiConfig(x=0.35, y=0.30, w=0.30, h=0.35),
+        config=FilterConfig(
+            pyramid_level=1,
+            low_hz=0.20,
+            high_hz=0.85,
+            keyframe_damp=0.0,
+            spatial_blur_ksize=5,
+        ),
+    )
+
+    gop_blocks = np.zeros_like(base)
+    last_res = None
+    for i in range(200):
+        t = i / 10.0
+        is_kf = i % 10 == 0
+        if is_kf:
+            coarse = rng.normal(0.0, 0.35, size=(30, 40)).astype(np.float32)
+            gop_blocks = np.repeat(np.repeat(coarse, 8, axis=0), 8, axis=1)
+        breath = math.sin(2.0 * math.pi * 0.37 * t)  # 22.2 BPM
+        frame = np.clip(
+            base + pattern * breath + gop_blocks + rng.normal(0.0, 0.3, size=base.shape),
+            0,
+            255,
+        ).astype(np.uint8)
+        last_res = proc.process(frame, t, is_keyframe=is_kf)
+
+    assert last_res is not None
+    assert last_res.bpm is not None
+    assert 19.5 <= last_res.bpm <= 25.0

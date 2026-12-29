@@ -94,6 +94,7 @@ class EulerianLumaProcessor:
         self._bpm_recent: deque[float] = deque(maxlen=5)
         self._bpm: float | None = None
         self._bpm_confidence: float = 0.0
+        self._bpm_hit_count: int = 0
         self._bpm_miss_count: int = 0
         self._coherence: float = 0.0
         self._diagnostics: BpmDiagnostics = BpmDiagnostics()
@@ -115,6 +116,7 @@ class EulerianLumaProcessor:
         self._bpm_recent.clear()
         self._bpm = None
         self._bpm_confidence = 0.0
+        self._bpm_hit_count = 0
         self._bpm_miss_count = 0
         self._coherence = 0.0
         self._diagnostics = BpmDiagnostics()
@@ -310,14 +312,21 @@ class EulerianLumaProcessor:
             raw_bpm, raw_conf, self._coherence, self._diagnostics = self._estimate_bpm()
             if raw_bpm is not None:
                 self._bpm_miss_count = 0
+                self._bpm_hit_count += 1
                 self._bpm_recent.append(raw_bpm)
-                self._bpm = round(float(np.median(self._bpm_recent)), 1)
-                self._bpm_confidence = raw_conf
+                # Require 3 consecutive passing ticks (~1.5s) to acquire a new lock so
+                # brief random noise spikes on an empty scene never flash a false BPM.
+                if self._bpm is not None or self._bpm_hit_count >= 3:
+                    self._bpm = round(float(np.median(self._bpm_recent)), 1)
+                    self._bpm_confidence = raw_conf
             else:
-                # Hold last valid reading briefly (~2.5s = 5 ticks) across a single sigh
-                # or brief pause, then clear cleanly to None if signal stays absent.
+                # Hold an active lock briefly (~2.5s = 5 ticks) across a single sigh or
+                # pause, then clear cleanly to None if the signal stays absent.
+                self._bpm_hit_count = 0
                 self._bpm_miss_count += 1
-                if self._bpm_miss_count >= 5:
+                if self._bpm is None:
+                    self._bpm_recent.clear()
+                elif self._bpm_miss_count >= 5:
                     self._bpm_recent.clear()
                     self._bpm = None
                     self._bpm_confidence = 0.0
@@ -406,8 +415,14 @@ class EulerianLumaProcessor:
         coherence = round(float(np.clip(rms / (mean_energy + 1e-6), 0.0, 1.0)), 3)
 
         window = np.hanning(n_samples)
-        spectrum = np.abs(np.fft.rfft(resampled * window)) ** 2
+        raw_spectrum = np.abs(np.fft.rfft(resampled * window)) ** 2
         freqs = np.fft.rfftfreq(n_samples, d=1.0 / fs)
+
+        # Divide out the 3-EMA bandpass filter's own transfer function |H(f)|^2 so smooth
+        # falling compression/1/f noise is not sculpted into an artificial passband peak.
+        dt_nom = float(np.clip(np.median(np.diff(times)), 0.01, 0.5))
+        h_pow = self._bandpass_power_response(freqs, dt_nom)
+        spectrum = raw_spectrum / h_pow
 
         # Build compact normalized spectrum for UI visualization (0.04 .. 1.50 Hz).
         vis_mask = (freqs >= 0.04) & (freqs <= 1.50)
@@ -445,12 +460,19 @@ class EulerianLumaProcessor:
             )
         )
 
-        sub_mask = (freqs >= 0.04) & (freqs < self.config.low_hz)
+        sub_mask = (freqs >= 0.05) & (freqs < self.config.low_hz)
         sub_ratio = (
             float(np.max(spectrum[sub_mask]) / (peak_power + 1e-12)) if np.any(sub_mask) else 0.0
         )
 
-        broad_mask = (freqs >= 0.10) & (freqs <= 2.50)
+        # Measure whitened SNR against the near-band floor rather than the attenuated
+        # stopband or the 1.0 Hz H.264 keyframe sinc^2 null.
+        snr_hi = (
+            min(max(self.config.high_hz + 0.10, 0.85), 0.92)
+            if self.config.high_hz <= 0.95
+            else min(self.config.high_hz, 2.0)
+        )
+        broad_mask = (freqs >= 0.10) & (freqs <= snr_hi)
         broad_mask[max(0, peak_idx - 1) : min(len(broad_mask), peak_idx + 2)] = False
         noise_floor_power = float(np.median(spectrum[broad_mask])) if np.any(broad_mask) else 0.0
         snr_broad = peak_power / (noise_floor_power + 1e-12)
@@ -473,13 +495,15 @@ class EulerianLumaProcessor:
                 peak_freq += delta * df
         candidate_bpm = round(peak_freq * 60.0, 1)
 
+        rms_threshold = max(0.028, 0.32 * self._noise_sigma_ema)
+
         gates = [
             {
                 "id": "rms",
                 "label": "RMS",
                 "value": round(rms, 4),
-                "threshold": ">= 0.028",
-                "passed": rms >= 0.028,
+                "threshold": f">= {rms_threshold:.3f}",
+                "passed": rms >= rms_threshold,
             },
             {
                 "id": "p99",
@@ -492,8 +516,8 @@ class EulerianLumaProcessor:
                 "id": "coherence",
                 "label": "Coherence",
                 "value": coherence,
-                "threshold": ">= 0.14",
-                "passed": coherence >= 0.14,
+                "threshold": ">= 0.16",
+                "passed": coherence >= 0.16,
             },
             {
                 "id": "local_peak",
@@ -506,8 +530,8 @@ class EulerianLumaProcessor:
                 "id": "sub_drift",
                 "label": "Sub-Drift",
                 "value": round(sub_ratio, 2),
-                "threshold": "<= 0.55",
-                "passed": sub_ratio <= 0.55,
+                "threshold": "<= 0.45",
+                "passed": sub_ratio <= 0.45,
             },
             {
                 "id": "snr",
@@ -526,15 +550,15 @@ class EulerianLumaProcessor:
         ]
 
         reject_reason = "ok"
-        if rms < 0.028:
+        if rms < rms_threshold:
             reject_reason = "low_rms"
         elif self._band_p99_ema < 0.42:
             reject_reason = "low_p99"
-        elif coherence < 0.14:
+        elif coherence < 0.16:
             reject_reason = "low_coherence"
         elif not is_local:
             reject_reason = "not_local_peak"
-        elif sub_ratio > 0.55:
+        elif sub_ratio > 0.45:
             reject_reason = "sub_band_drift"
         elif snr_broad < 12.0:
             reject_reason = "low_snr"
@@ -554,3 +578,14 @@ class EulerianLumaProcessor:
 
         confidence = float(np.clip((snr_broad - 8.0) / 25.0, 0.0, 1.0))
         return candidate_bpm, round(confidence, 2), coherence, diag
+
+    def _bandpass_power_response(self, freqs: np.ndarray, dt_s: float) -> np.ndarray:
+        """Exact discrete-time |H(f)|^2 of the cascaded 3-EMA temporal bandpass filter."""
+        a_low = 1.0 - math.exp(-2.0 * math.pi * self.config.low_hz * dt_s)
+        a_high = 1.0 - math.exp(-2.0 * math.pi * self.config.high_hz * dt_s)
+        z_inv = np.exp(-2j * np.pi * freqs * dt_s)
+        h_low = a_low / (1.0 - (1.0 - a_low) * z_inv)
+        h_high = a_high / (1.0 - (1.0 - a_high) * z_inv)
+        h_pow = np.abs((h_high - h_low) * (1.0 - h_low)) ** 2
+        floor = max(1e-6, float(np.max(h_pow)) * 1e-3)
+        return np.maximum(h_pow, floor)
