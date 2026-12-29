@@ -7,7 +7,7 @@ See subtle motion in video with a live, adjustable overlay. Try the built-in syn
 
 ## Try it without a camera
 
-From this repository with [uv](https://docs.astral.sh/uv/) and Python 3.11–3.13:
+From this repository with [uv](https://docs.astral.sh/uv/) and Python 3.12–3.13:
 
 ```sh
 uv run --locked --python 3.12 breath-vis --demo
