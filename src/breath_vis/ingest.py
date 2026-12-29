@@ -178,7 +178,7 @@ def iter_av_frames(
             "rtsp_transport": "tcp",
             "fflags": "nobuffer",
             "flags": "low_delay",
-            "stimeout": timeout_us,
+            "timeout": timeout_us,
         }
 
     av_timeout: tuple[float, float] | None = (
@@ -191,7 +191,7 @@ def iter_av_frames(
             video_stream = next((s for s in container.streams if s.type == "video"), None)
             if video_stream is None:
                 raise RuntimeError("No video stream found in configured source")
-            video_stream.thread_type = "AUTO"
+            video_stream.cctx.thread_type = "AUTO"
 
             avg_fps = float(video_stream.average_rate) if video_stream.average_rate else 10.0
             frame_period = 1.0 / max(1.0, min(60.0, avg_fps))
