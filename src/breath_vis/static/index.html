@@ -487,6 +487,109 @@
     .autotune-table tr:first-child td {
       color: var(--teal);
     }
+    .guide-box {
+      background: #0d121a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .guide-box[hidden] { display: none; }
+    .guide-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .guide-top strong {
+      color: var(--text);
+      font-size: 12px;
+      letter-spacing: 0.01em;
+    }
+    .guide-steps {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 8px;
+    }
+    @media (max-width: 1100px) {
+      .guide-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 600px) {
+      .guide-steps { grid-template-columns: 1fr; }
+    }
+    .guide-step {
+      background: #101621;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 8px 9px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11px;
+      line-height: 1.4;
+      color: var(--muted);
+    }
+    .guide-step.active {
+      border-color: rgba(245, 158, 45, 0.65);
+      background: rgba(245, 158, 45, 0.07);
+    }
+    .guide-step.done {
+      border-color: rgba(56, 217, 192, 0.45);
+      background: rgba(56, 217, 192, 0.06);
+    }
+    .guide-step-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+      color: var(--text);
+      font-size: 11.5px;
+    }
+    .guide-num {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 18px;
+      height: 18px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 700;
+      flex-shrink: 0;
+      background: #182030;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .guide-step.active .guide-num {
+      border-color: var(--amber);
+      color: var(--amber);
+      background: rgba(245, 158, 45, 0.14);
+    }
+    .guide-step.done .guide-num {
+      border-color: var(--teal);
+      color: var(--teal);
+      background: rgba(56, 217, 192, 0.16);
+    }
+    .guide-step strong { color: var(--text); font-weight: 600; }
+    .guide-status {
+      font-size: 10.5px;
+      color: var(--amber);
+      font-variant-numeric: tabular-nums;
+    }
+    .guide-step.done .guide-status { color: var(--teal); }
+    .guide-tip {
+      font-size: 11px;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+      padding-top: 6px;
+    }
+    .guide-tip strong { color: var(--text); font-weight: 600; }
   </style>
 </head>
 <body>
@@ -560,10 +663,47 @@
           <div class="diag-actions">
             <button id="btn-freeze" type="button" class="primary">Freeze 20s</button>
             <button id="btn-autotune" type="button" disabled>Auto-Suggest</button>
+            <button id="btn-toggle-guide" type="button" title="Toggle step-by-step tuning workflow">Guide</button>
             <button id="btn-toggle-diag" type="button">Hide</button>
           </div>
         </div>
         <div id="diag-body" class="diag-body">
+          <div id="tuning-guide" class="guide-box">
+            <div class="guide-top">
+              <strong>How to get the best results (Freeze &rarr; Auto-Suggest &rarr; Save)</strong>
+              <button id="btn-dismiss-guide" type="button">Hide Guide</button>
+            </div>
+            <ol class="guide-steps">
+              <li id="guide-step-1" class="guide-step">
+                <div class="guide-step-head"><span class="guide-num">1</span><span>Tight chest ROI</span></div>
+                <div>Draw a tight box over the chest/torso (or wait ~15s and click <strong>Auto-ROI</strong>). Zoom in first if needed.</div>
+                <div id="guide-status-1" class="guide-status"></div>
+              </li>
+              <li id="guide-step-2" class="guide-step">
+                <div class="guide-step-head"><span class="guide-num">2</span><span>Empty Ref Box</span></div>
+                <div>Tap <strong>Ref Box</strong> and drag over a still, empty corner so Auto-Suggest can separate real motion from H.264 shimmer.</div>
+                <div id="guide-status-2" class="guide-status"></div>
+              </li>
+              <li id="guide-step-3" class="guide-step">
+                <div class="guide-step-head"><span class="guide-num">3</span><span>Freeze 20s</span></div>
+                <div>Wait ~15&ndash;20s during calm rest, then click <strong>Freeze 20s</strong> to snapshot frames in RAM for instant replay.</div>
+                <div id="guide-status-3" class="guide-status"></div>
+              </li>
+              <li id="guide-step-4" class="guide-step">
+                <div class="guide-step-head"><span class="guide-num">4</span><span>Auto-Suggest &amp; Apply</span></div>
+                <div>Click <strong>Auto-Suggest</strong> to sweep presets on the clip, then <strong>Apply</strong> the top row with high Lock % and ~0% Ref glow.</div>
+                <div id="guide-status-4" class="guide-status"></div>
+              </li>
+              <li id="guide-step-5" class="guide-step">
+                <div class="guide-step-head"><span class="guide-num">5</span><span>Resume &amp; Save</span></div>
+                <div>Click <strong>Resume Live</strong> to verify on live video, then click <strong>Save YAML</strong> (or <strong>Copy Link</strong>) to keep your tuned setup.</div>
+                <div id="guide-status-5" class="guide-status"></div>
+              </li>
+            </ol>
+            <div class="guide-tip">
+              <strong>Tip:</strong> Seeing glow on an empty scene? Click <strong>Freeze 20s</strong> on the empty scene and run <strong>Auto-Suggest</strong> to pick a quieter Keyframe Damp &amp; Noise Floor, then <strong>Save YAML</strong>.
+            </div>
+          </div>
           <div id="gate-row" class="gate-row"></div>
           <canvas id="fft-canvas" width="900" height="112"></canvas>
 
@@ -670,6 +810,7 @@
 
   <script>
     const STORAGE_KEY = "breath_vis_selected_stream";
+    const GUIDE_STORAGE_KEY = "breath_vis_guide_hidden";
     const state = {
       streams: [],
       current: null,
@@ -693,6 +834,9 @@
       replayTimer: null,
       frozen: false,
       frozenDuration: 0,
+      autotuneRan: false,
+      autotuneApplied: false,
+      savedOnce: false,
       bufferSeconds: 0,
       overviewSeconds: 0,
       lastDiagnostics: null,
@@ -733,9 +877,11 @@
     function setDirty(isDirty) {
       state.dirty = isDirty;
       const btn = $("btn-save");
-      if (!state.canSave) return;
-      btn.classList.toggle("dirty", isDirty);
-      btn.textContent = isDirty ? "Save*" : "Save YAML";
+      if (state.canSave) {
+        btn.classList.toggle("dirty", isDirty);
+        btn.textContent = isDirty ? "Save*" : "Save YAML";
+      }
+      updateTuningGuide();
     }
 
     function renderFeedSelector() {
@@ -877,6 +1023,9 @@
       state.stalePolls = 0;
       state.bufferSeconds = 0;
       state.overviewSeconds = 0;
+      state.autotuneRan = false;
+      state.autotuneApplied = false;
+      state.savedOnce = false;
       resetView();
       syncFeedSelector();
       try { localStorage.setItem(STORAGE_KEY, name); } catch (_) {}
@@ -927,6 +1076,7 @@
       if (state.lastDiagnostics) {
         drawFftSpectrum(state.lastDiagnostics);
       }
+      updateTuningGuide();
     }
 
     function schedulePatch(opts = false) {
@@ -1011,6 +1161,7 @@
       const resp = await fetch("/api/config/save", { method: "POST" });
       const btn = $("btn-save");
       if (resp.ok) {
+        state.savedOnce = true;
         setDirty(false);
         btn.textContent = "Saved";
         setTimeout(() => { if (!state.dirty) btn.textContent = "Save YAML"; }, 1400);
@@ -1490,6 +1641,97 @@
       finishInteraction(false);
     });
 
+    // --- Interactive Step-by-Step Tuning Guide ---
+    function setGuideVisible(visible, persist = true) {
+      const box = $("tuning-guide");
+      const btn = $("btn-toggle-guide");
+      box.hidden = !visible;
+      btn.classList.toggle("active", visible);
+      if (persist) {
+        try { localStorage.setItem(GUIDE_STORAGE_KEY, visible ? "0" : "1"); } catch (_) {}
+      }
+    }
+
+    function updateTuningGuide() {
+      const roi = state.roi;
+      const tightRoi = Boolean(roi && roi.w <= 0.45 && roi.h <= 0.45);
+      const hasRef = Boolean(state.refRoi);
+      const bufReady = state.bufferSeconds >= 12.0;
+      const frozen = Boolean(state.frozen);
+      const applied = Boolean(state.autotuneApplied);
+      const saved = Boolean(state.savedOnce && !state.dirty);
+
+      const s1Done = tightRoi;
+      const s2Done = hasRef;
+      const s3Done = frozen || applied;
+      const s4Done = applied;
+      const s5Done = saved;
+
+      const activeStep = !s1Done
+        ? 1
+        : !s2Done && !frozen
+        ? 2
+        : !s3Done
+        ? 3
+        : !s4Done
+        ? 4
+        : !s5Done
+        ? 5
+        : 0;
+
+      const statuses = [
+        "",
+        s1Done
+          ? `Set (${Math.round(roi.w * 100)}%×${Math.round(roi.h * 100)}%)`
+          : "Current ROI is wide — tighten around chest",
+        s2Done ? "Reference corner set" : "Recommended before freezing",
+        frozen
+          ? `Frozen ${state.frozenDuration.toFixed(1)}s clip`
+          : applied
+          ? "Clip tuned"
+          : bufReady
+          ? `Ready (${state.bufferSeconds.toFixed(0)}s buffered)`
+          : state.bufferSeconds > 0
+          ? `Buffering ${state.bufferSeconds.toFixed(0)}s / 20s...`
+          : "Waiting for live frames...",
+        applied
+          ? "Preset applied"
+          : state.autotuneRan
+          ? "Pick a row and click Apply"
+          : frozen
+          ? "Ready — click Auto-Suggest"
+          : "Unlocks after Freeze 20s",
+        saved
+          ? "Saved to YAML"
+          : state.dirty
+          ? (frozen ? "Click Resume Live, then Save" : (state.canSave ? "Unsaved — click Save*" : "Use Copy Link to bookmark"))
+          : "Verify live, then save changes",
+      ];
+      const dones = [false, s1Done, s2Done, s3Done, s4Done, s5Done];
+
+      for (let i = 1; i <= 5; i++) {
+        const el = $(`guide-step-${i}`);
+        if (!el) continue;
+        el.classList.toggle("done", dones[i]);
+        el.classList.toggle("active", activeStep === i);
+        const num = el.querySelector(".guide-num");
+        if (num) num.textContent = dones[i] ? "✓" : String(i);
+        const st = $(`guide-status-${i}`);
+        if (st) st.textContent = statuses[i];
+      }
+    }
+
+    $("btn-toggle-guide").addEventListener("click", () => {
+      const box = $("tuning-guide");
+      const nextVisible = box.hidden;
+      if (nextVisible) {
+        $("diag-body").classList.remove("collapsed");
+        $("btn-toggle-diag").textContent = "Hide";
+      }
+      setGuideVisible(nextVisible, true);
+    });
+    $("btn-dismiss-guide").addEventListener("click", () => setGuideVisible(false, true));
+
     // --- Tier 1 & Tier 2: Live Diagnostics HUD + 20s Freeze Replay & Auto-Suggest ---
     $("btn-toggle-diag").addEventListener("click", () => {
       const body = $("diag-body");
@@ -1535,6 +1777,7 @@
         panel.hidden = true;
         $("autotune-wrap").hidden = true;
       }
+      updateTuningGuide();
     }
 
     async function enterFrozenMode() {
@@ -1640,7 +1883,9 @@
         );
         if (!resp.ok) return;
         const data = await resp.json();
+        state.autotuneRan = true;
         renderAutotuneTable(data.candidates || []);
+        updateTuningGuide();
       } finally {
         btn.textContent = "Auto-Suggest";
         btn.disabled = !state.frozen;
@@ -1679,8 +1924,10 @@
           `<td><button type="button" class="primary">Apply</button></td>`;
         tr.querySelector("button").addEventListener("click", () => {
           state.filter = { ...state.filter, ...c.filter };
+          state.autotuneApplied = true;
           syncControls();
           schedulePatch(false);
+          updateTuningGuide();
         });
         tbody.appendChild(tr);
       }
@@ -1897,6 +2144,12 @@
     }
 
     window.addEventListener("resize", resizeRoiCanvas);
+    (() => {
+      let hidden = false;
+      try { hidden = localStorage.getItem(GUIDE_STORAGE_KEY) === "1"; } catch (_) {}
+      setGuideVisible(!hidden, false);
+      updateTuningGuide();
+    })();
     init();
   </script>
 </body>
