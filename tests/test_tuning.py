@@ -13,7 +13,9 @@ from breath_vis.server import create_app
 from breath_vis.tuning import (
     BufferedSample,
     FrozenClip,
+    OverviewSample,
     autotune_clip,
+    detect_breathing_roi,
     render_frozen_playback_frame,
     replay_clip,
 )
@@ -168,6 +170,96 @@ def test_autotune_empty_shimmer_clip_prefers_quiet_damped_preset() -> None:
     assert top["bpm"] is None
     assert top["lit_pct"] < baseline_rep["lit_pct"]
     assert top["filter"]["keyframe_damp"] > 0.0 or top["filter"]["noise_floor"] > 0.18
+
+
+def test_detect_breathing_roi_locates_chest_and_rejects_empty_scene() -> None:
+    """Motion-Guided Auto-ROI locates an off-center chest and stays quiet on an empty scene."""
+    rng = np.random.default_rng(41)
+    h, w = 180, 320
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    base = np.full((h, w), 100.0, dtype=np.float32)
+    cfg = FilterConfig(
+        pyramid_level=1,
+        low_hz=0.20,
+        high_hz=0.85,
+        keyframe_damp=0.0,
+        spatial_blur_ksize=5,
+    )
+
+    # 1. Off-center 24 BPM chest at (0.68, 0.36) over 1.0 Hz GOP shimmer
+    cx_true, cy_true = 0.68, 0.36
+    patch = np.exp(-(((xx - cx_true * w) ** 2) / 14.0**2 + ((yy - cy_true * h) ** 2) / 10.0**2))
+    chest_samples: list[OverviewSample] = []
+    empty_samples: list[OverviewSample] = []
+    gop_chest = np.zeros((h, w), dtype=np.float32)
+    gop_empty = np.zeros((h, w), dtype=np.float32)
+
+    for i in range(160):
+        t = i / 10.0
+        is_kf = i % 10 == 0
+        if is_kf:
+            b1 = rng.normal(0.0, 0.5, size=(h // 6, w // 6)).astype(np.float32)
+            gop_chest = cv2.resize(b1, (w, h), interpolation=cv2.INTER_NEAREST)
+            b2 = rng.normal(0.0, 1.8, size=(h // 6, w // 6)).astype(np.float32)
+            gop_empty = cv2.resize(b2, (w, h), interpolation=cv2.INTER_NEAREST)
+        mod = 1.8 * patch * math.sin(2.0 * math.pi * 0.40 * t)
+        f_chest = np.clip(base + mod + gop_chest + rng.normal(0.0, 0.3, (h, w)), 0, 255).astype(
+            np.uint8
+        )
+        f_empty = np.clip(base + gop_empty + rng.normal(0.0, 0.3, (h, w)), 0, 255).astype(np.uint8)
+        chest_samples.append(
+            OverviewSample(
+                luma_u8=f_chest,
+                global_median=float(np.median(f_chest[::4, ::4])),
+                timestamp=t,
+                is_keyframe=is_kf,
+            )
+        )
+        empty_samples.append(
+            OverviewSample(
+                luma_u8=f_empty,
+                global_median=float(np.median(f_empty[::4, ::4])),
+                timestamp=t,
+                is_keyframe=is_kf,
+            )
+        )
+
+    found = detect_breathing_roi(chest_samples, cfg)
+    assert found["found"] is True
+    assert found["roi"] is not None
+    assert found["ref_roi"] is not None
+    assert 21.0 <= found["bpm"] <= 27.0
+    roi = found["roi"]
+    cx_est = roi["x"] + roi["w"] / 2.0
+    cy_est = roi["y"] + roi["h"] / 2.0
+    assert abs(cx_est - cx_true) < 0.08
+    assert abs(cy_est - cy_true) < 0.08
+
+    empty = detect_breathing_roi(empty_samples, cfg)
+    assert empty["found"] is False
+    assert empty["roi"] is None
+
+
+def test_auto_roi_api_endpoint_and_ui_button() -> None:
+    cfg = AppConfig(
+        server=ServerConfig(idle_shutdown_seconds=5.0),
+        streams={
+            "demo": StreamConfig(
+                url="synthetic://breathing?bpm=24&fps=20&width=240&height=160",
+                label="Demo",
+                roi=RoiConfig(x=0.25, y=0.20, w=0.50, h=0.60),
+            )
+        },
+    )
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        html = client.get("/").text
+        assert "btn-auto-roi" in html
+        resp = client.post("/api/streams/demo/auto-roi")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["found"] is False
+        assert "10s" in body["reason"]
 
 
 def test_tuning_api_freeze_replay_autotune_and_ref_roi_lifecycle() -> None:

@@ -103,6 +103,14 @@ def create_app(
         worker.reset_filter()
         return JSONResponse(content={"status": "reset", "stream": name}, headers=_NO_STORE)
 
+    @app.post("/api/streams/{name}/auto-roi")
+    def auto_detect_stream_roi(name: str, apply: bool = True, set_ref: bool = True) -> JSONResponse:
+        worker = manager.get_worker(name)
+        if worker is None:
+            raise HTTPException(status_code=404, detail=f"Unknown stream: {name}")
+        res = worker.auto_detect_roi(apply=apply, set_ref=set_ref)
+        return JSONResponse(content=res, headers=_NO_STORE)
+
     @app.get("/api/streams/{name}/telemetry")
     def get_telemetry(name: str) -> JSONResponse:
         worker = manager.get_worker(name)

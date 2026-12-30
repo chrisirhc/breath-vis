@@ -22,8 +22,11 @@ from .tuning import (
     FROZEN_CLIP_TTL_SECONDS,
     BufferedSample,
     FrozenClip,
+    OverviewSample,
     autotune_clip,
+    detect_breathing_roi,
     downscale_patch_if_large,
+    make_overview_luma,
     render_frozen_playback_frame,
     replay_clip,
 )
@@ -291,8 +294,10 @@ class StreamWorker:
         self._last_result: ProcessedFrame | None = None
         self._last_ref_result: ProcessedFrame | None = None
 
-        # Ephemeral RAM-only 20s ROI ring buffer + optional frozen tuning snapshot.
+        # Ephemeral RAM-only 20s ROI ring buffer, full-frame overview buffer for Auto-ROI,
+        # and optional frozen tuning snapshot.
         self._ring_buffer: deque[BufferedSample] = deque(maxlen=220)
+        self._overview_buffer: deque[OverviewSample] = deque(maxlen=220)
         self._last_roi_bgr: np.ndarray | None = None
         self._last_full_bgr: np.ndarray | None = None
         self._frozen_clip: FrozenClip | None = None
@@ -448,6 +453,28 @@ class StreamWorker:
             "candidates": candidates,
         }
 
+    def auto_detect_roi(
+        self,
+        *,
+        apply: bool = True,
+        set_ref: bool = True,
+    ) -> dict[str, Any]:
+        """Run Motion-Guided Auto-ROI on the RAM-only overview buffer."""
+        with self._lock:
+            samples = list(self._overview_buffer)
+            cfg = self._config.filter.model_copy(deep=True)
+
+        result = detect_breathing_roi(samples, cfg)
+        if result["found"] and apply and result["roi"] is not None:
+            new_roi = RoiConfig(**result["roi"])
+            new_ref = (
+                RoiConfig(**result["ref_roi"])
+                if set_ref and result.get("ref_roi") is not None
+                else None
+            )
+            self.update_config(roi=new_roi, ref_roi=new_ref)
+        return result
+
     def health_snapshot(self) -> dict[str, Any]:
         """Non-mutating status snapshot for /healthz (does not start idle workers)."""
         with self._lock:
@@ -480,6 +507,17 @@ class StreamWorker:
             buf_s = (
                 round(max(0.0, self._ring_buffer[-1].timestamp - self._ring_buffer[0].timestamp), 1)
                 if len(self._ring_buffer) >= 2
+                else 0.0
+            )
+            overview_s = (
+                round(
+                    max(
+                        0.0,
+                        self._overview_buffer[-1].timestamp - self._overview_buffer[0].timestamp,
+                    ),
+                    1,
+                )
+                if len(self._overview_buffer) >= 2
                 else 0.0
             )
             if (
@@ -520,6 +558,7 @@ class StreamWorker:
                 "ref_stats": ref_stats,
                 "buffer_seconds": buf_s,
                 "buffer_frames": len(self._ring_buffer),
+                "overview_seconds": overview_s,
                 "frozen": {
                     "active": self._frozen_clip is not None,
                     "frames": len(self._frozen_clip.samples) if self._frozen_clip else 0,
@@ -668,6 +707,14 @@ class StreamWorker:
                                 ref_u8=ref_u8_sample,
                             )
                         )
+                        self._overview_buffer.append(
+                            OverviewSample(
+                                luma_u8=make_overview_luma(raw.luma),
+                                global_median=global_median,
+                                timestamp=raw.timestamp,
+                                is_keyframe=raw.is_keyframe,
+                            )
+                        )
                         self._last_roi_bgr = downscale_patch_if_large(raw.bgr[y0:y1, x0:x1])
                         self._last_full_bgr = downscale_patch_if_large(
                             raw.bgr, max_width=self._max_output_width
@@ -746,6 +793,7 @@ class StreamWorker:
             self._last_result = None
             self._last_ref_result = None
             self._ring_buffer.clear()
+            self._overview_buffer.clear()
             self._last_roi_bgr = None
             self._last_full_bgr = None
             self._processor.reset()

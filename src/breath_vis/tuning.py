@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import math
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -13,7 +14,18 @@ from .overlay import render_overlay
 from .processor import EulerianLumaProcessor, ProcessedFrame
 
 MAX_BUFFER_WIDTH = 640
+OVERVIEW_SIZE = (320, 180)
 FROZEN_CLIP_TTL_SECONDS = 600.0
+
+
+@dataclass(slots=True)
+class OverviewSample:
+    """One downscaled full-frame luma sample for RAM-only Motion-Guided Auto-ROI."""
+
+    luma_u8: np.ndarray
+    global_median: float
+    timestamp: float
+    is_keyframe: bool
 
 
 @dataclass(slots=True)
@@ -494,3 +506,374 @@ def render_frozen_playback_frame(
         [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality],
     )
     return encoded.tobytes() if ok else None
+
+
+def make_overview_luma(luma_u8: np.ndarray) -> np.ndarray:
+    """Downscale a full luma frame to 320x180 via area averaging for Auto-ROI."""
+    w, h = OVERVIEW_SIZE
+    if luma_u8.shape[1] == w and luma_u8.shape[0] == h:
+        return luma_u8.copy()
+    return cv2.resize(luma_u8, (w, h), interpolation=cv2.INTER_AREA)
+
+
+def _select_quiet_ref_roi(
+    cell_rms: np.ndarray,
+    roi: RoiConfig,
+    *,
+    mx: int,
+    my: int,
+) -> RoiConfig | None:
+    gh, gw = cell_rms.shape
+    ref_w = max(5, int(round(gw * 0.10)))
+    ref_h = max(4, int(round(gh * 0.12)))
+    excl = np.zeros((gh, gw), dtype=bool)
+    ex0 = max(0, int(roi.x * gw) - 4)
+    ex1 = min(gw, int((roi.x + roi.w) * gw) + 4)
+    ey0 = max(0, int(roi.y * gh) - 4)
+    ey1 = min(gh, int((roi.y + roi.h) * gh) + 4)
+    excl[ey0:ey1, ex0:ex1] = True
+
+    best_ref: RoiConfig | None = None
+    best_e = float("inf")
+    for ry in range(my, gh - my - ref_h + 1, 2):
+        for rx in range(mx, gw - mx - ref_w + 1, 2):
+            if np.any(excl[ry : ry + ref_h, rx : rx + ref_w]):
+                continue
+            energy = float(np.mean(cell_rms[ry : ry + ref_h, rx : rx + ref_w]))
+            if energy < best_e:
+                best_e = energy
+                best_ref = RoiConfig(
+                    x=round(rx / gw, 4),
+                    y=round(ry / gh, 4),
+                    w=round(ref_w / gw, 4),
+                    h=round(ref_h / gh, 4),
+                )
+    return best_ref
+
+
+def detect_breathing_roi(
+    samples: list[OverviewSample],
+    config: FilterConfig,
+    *,
+    search_roi: RoiConfig | None = None,
+) -> dict[str, Any]:
+    """Locate a localized periodic breathing region and quiet Ref Box via pure DSP."""
+    t_start = time.perf_counter()
+    if len(samples) < 50:
+        return {
+            "found": False,
+            "roi": None,
+            "ref_roi": None,
+            "bpm": None,
+            "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
+            "reason": "Need at least ~10s of live video buffered first",
+        }
+
+    ts = np.asarray([s.timestamp for s in samples], dtype=np.float64)
+    span = float(ts[-1] - ts[0])
+    if span < 10.0:
+        return {
+            "found": False,
+            "roi": None,
+            "ref_roi": None,
+            "bpm": None,
+            "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
+            "reason": f"Need at least 10s buffered (currently {span:.1f}s)",
+        }
+
+    gw, gh = 80, 45
+    small = np.stack(
+        [
+            cv2.resize(s.luma_u8, (gw, gh), interpolation=cv2.INTER_AREA).astype(np.float32)
+            for s in samples
+        ],
+        axis=0,
+    )
+    gmed = np.asarray([s.global_median for s in samples], dtype=np.float32)[:, None, None]
+    centered = small - gmed
+
+    n_frames = centered.shape[0]
+    ema_low = centered[0].copy()
+    ema_high = centered[0].copy()
+    ema_hp2 = np.zeros_like(ema_low)
+    prev = centered[0].copy()
+    gross_hold = 0.0
+    band_seq = np.zeros((n_frames, gh, gw), dtype=np.float32)
+    t0 = ts[0]
+
+    for i in range(1, n_frames):
+        dt = float(np.clip(ts[i] - ts[i - 1], 0.01, 0.5))
+        cur = centered[i]
+        step = np.abs(cur - prev)
+        motion = float(np.percentile(step, 90))
+        if samples[i].is_keyframe and config.keyframe_damp > 0.0:
+            delta = (cur - prev) * config.keyframe_damp
+            ema_low += delta
+            ema_high += delta
+        if motion > config.gross_motion_threshold:
+            gross_hold = 0.6
+            ema_low += 0.65 * (cur - ema_low)
+            ema_high += 0.65 * (cur - ema_high)
+            ema_hp2 *= 0.2
+            band = np.zeros_like(ema_low)
+        elif gross_hold > 0.0:
+            gross_hold = max(0.0, gross_hold - dt)
+            ema_low += 0.45 * (cur - ema_low)
+            ema_high += 0.45 * (cur - ema_high)
+            ema_hp2 *= 0.4
+            band = np.zeros_like(ema_low)
+        else:
+            a_low = 1.0 - math.exp(-2.0 * math.pi * config.low_hz * dt)
+            a_high = 1.0 - math.exp(-2.0 * math.pi * config.high_hz * dt)
+            ema_low += a_low * (cur - ema_low)
+            ema_high += a_high * (cur - ema_high)
+            raw_b = ema_high - ema_low
+            ema_hp2 += a_low * (raw_b - ema_hp2)
+            band = cv2.GaussianBlur(raw_b - ema_hp2, (3, 3), 0)
+        prev = cur
+        band_seq[i] = band
+
+    valid_mask = (ts - t0) >= 2.0
+    ts_v = ts[valid_mask]
+    bv = band_seq[valid_mask]
+    span_v = float(ts_v[-1] - ts_v[0]) if len(ts_v) >= 2 else 0.0
+    if len(ts_v) < 40 or span_v < 8.0:
+        return {
+            "found": False,
+            "roi": None,
+            "ref_roi": None,
+            "bpm": None,
+            "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
+            "reason": "Need at least ~10s of steady video after warmup",
+        }
+
+    fs = 10.0
+    n_s = int(round(span_v * fs))
+    ut = np.linspace(ts_v[0], ts_v[-1], n_s)
+    idx_hi = np.clip(np.searchsorted(ts_v, ut, side="right"), 1, len(ts_v) - 1)
+    idx_lo = idx_hi - 1
+    denom = np.maximum(ts_v[idx_hi] - ts_v[idx_lo], 1e-9)
+    frac = ((ut - ts_v[idx_lo]) / denom).astype(np.float32)[:, None, None]
+    resamp = bv[idx_lo] * (1.0 - frac) + bv[idx_hi] * frac
+    resamp -= np.mean(resamp, axis=0, keepdims=True)
+
+    cell_rms = np.sqrt(np.mean(resamp * resamp, axis=0))
+    win = np.hanning(n_s).astype(np.float32)[:, None, None]
+    raw_spec = np.abs(np.fft.rfft(resamp * win, axis=0)) ** 2
+    freqs = np.fft.rfftfreq(n_s, d=1.0 / fs)
+
+    dt_nom = float(np.clip(np.median(np.diff(ts_v)), 0.01, 0.5))
+    a_low = 1.0 - math.exp(-2.0 * math.pi * config.low_hz * dt_nom)
+    a_high = 1.0 - math.exp(-2.0 * math.pi * config.high_hz * dt_nom)
+    z_inv = np.exp(-2j * np.pi * freqs * dt_nom)
+    h_low = a_low / (1.0 - (1.0 - a_low) * z_inv)
+    h_high = a_high / (1.0 - (1.0 - a_high) * z_inv)
+    h_pow = np.abs((h_high - h_low) * (1.0 - h_low)) ** 2
+    h_pow = np.maximum(h_pow, max(1e-6, float(np.max(h_pow)) * 1e-3)).astype(np.float32)
+    w_spec = raw_spec / h_pow[:, None, None]
+
+    band_idx = np.where((freqs >= config.low_hz) & (freqs <= config.high_hz))[0]
+    if band_idx.size < 3:
+        return {
+            "found": False,
+            "roi": None,
+            "ref_roi": None,
+            "bpm": None,
+            "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
+            "reason": "Bandpass range too narrow for spectral search",
+        }
+
+    band_spec = w_spec[band_idx]
+    pk_idx = band_idx[np.argmax(band_spec, axis=0)]
+    yy, xx = np.mgrid[0:gh, 0:gw]
+    pk_pow = w_spec[pk_idx, yy, xx]
+    pk_freq = freqs[pk_idx]
+
+    prev_pow = w_spec[np.maximum(0, pk_idx - 1), yy, xx]
+    next_pow = w_spec[np.minimum(len(freqs) - 1, pk_idx + 1), yy, xx]
+    is_local = (pk_idx > 0) & (pk_idx < len(freqs) - 1) & (pk_pow > prev_pow) & (pk_pow > next_pow)
+
+    sub_m = (freqs >= 0.05) & (freqs < config.low_hz)
+    sub_max = (
+        np.max(w_spec[sub_m], axis=0) if np.any(sub_m) else np.zeros((gh, gw), dtype=np.float32)
+    )
+    sub_ratio = sub_max / (pk_pow + 1e-12)
+
+    snr_hi = (
+        min(max(config.high_hz + 0.10, 0.85), 0.92)
+        if config.high_hz <= 0.95
+        else min(config.high_hz, 2.0)
+    )
+    near_idx = np.where((freqs >= 0.10) & (freqs <= snr_hi))[0]
+    near_floor = np.percentile(w_spec[near_idx], 40, axis=0)
+    snr = pk_pow / (near_floor + 1e-12)
+
+    lobe_lo = np.maximum(int(band_idx[0]), pk_idx - 1)
+    lobe_hi = np.minimum(int(band_idx[-1]), pk_idx + 1)
+    lobe_pow = w_spec[lobe_lo, yy, xx] + pk_pow + w_spec[lobe_hi, yy, xx]
+    lobe_pow -= np.where(lobe_lo == pk_idx, pk_pow, 0.0)
+    lobe_pow -= np.where(lobe_hi == pk_idx, pk_pow, 0.0)
+    purity = lobe_pow / (np.sum(band_spec, axis=0) + 1e-12)
+
+    mx, my = max(2, int(round(gw * 0.05))), max(2, int(round(gh * 0.05)))
+    search_mask = np.zeros((gh, gw), dtype=bool)
+    if search_roi is not None:
+        sx0 = max(mx, int(round(search_roi.x * gw)))
+        sy0 = max(my, int(round(search_roi.y * gh)))
+        sx1 = min(gw - mx, int(round((search_roi.x + search_roi.w) * gw)))
+        sy1 = min(gh - my, int(round((search_roi.y + search_roi.h) * gh)))
+        if sx1 > sx0 + 2 and sy1 > sy0 + 2:
+            search_mask[sy0:sy1, sx0:sx1] = True
+    if not np.any(search_mask):
+        search_mask[my : gh - my, mx : gw - mx] = True
+
+    bg_rms = float(np.median(cell_rms[search_mask]))
+    rms_floor = max(0.04, bg_rms * 1.25)
+    active = (
+        search_mask
+        & is_local
+        & (sub_ratio <= 0.45)
+        & (snr >= 10.0)
+        & (purity >= 0.35)
+        & (cell_rms >= rms_floor)
+    )
+
+    score_map = np.where(active, cell_rms * np.log1p(np.minimum(snr, 500.0)), 0.0).astype(
+        np.float32
+    )
+    smooth = cv2.GaussianBlur(score_map, (5, 5), 0)
+
+    if int(np.sum(active)) < 3 or float(np.max(smooth)) <= 1e-4:
+        return {
+            "found": False,
+            "roi": None,
+            "ref_roi": None,
+            "bpm": None,
+            "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
+            "reason": "No localized breathing signal detected (scene looks empty or quiet)",
+        }
+
+    # Evaluate up to 3 distinct spatial hotspots with the real EulerianLumaProcessor.
+    work_smooth = smooth.copy()
+    val_cfg = config.model_copy(update={"pyramid_level": 0})
+    best_result: dict[str, Any] | None = None
+    best_rank = -1.0
+
+    for _ in range(3):
+        peak_val = float(np.max(work_smooth))
+        if peak_val <= 1e-4:
+            break
+        by, bx = np.unravel_index(int(np.argmax(work_smooth)), work_smooth.shape)
+        # Non-maximum suppression around this hotspot for subsequent iterations.
+        work_smooth[max(0, by - 5) : min(gh, by + 6), max(0, bx - 8) : min(gw, bx + 9)] = 0.0
+
+        dom_freq = float(pk_freq[by, bx])
+        local_score_max = float(
+            np.max(score_map[max(0, by - 4) : min(gh, by + 5), max(0, bx - 6) : min(gw, bx + 7)])
+        )
+        if local_score_max <= 1e-4:
+            continue
+        freq_match = (
+            active
+            & (np.abs(pk_freq - dom_freq) <= 0.10)
+            & (score_map >= 0.35 * local_score_max)
+        )
+        _, labels = cv2.connectedComponents(freq_match.astype(np.uint8))
+        target_lbl = int(labels[by, bx])
+        if target_lbl == 0:
+            ys, xs = np.where(freq_match)
+            if len(xs) == 0:
+                continue
+            nearest = int(np.argmin((ys - by) ** 2 + (xs - bx) ** 2))
+            if (ys[nearest] - by) ** 2 + (xs[nearest] - bx) ** 2 > 36:
+                continue
+            target_lbl = int(labels[ys[nearest], xs[nearest]])
+
+        comp = labels == target_lbl
+        ys, xs = np.where(comp)
+        x0_n, x1_n = float(xs.min()) / gw, float(xs.max() + 1) / gw
+        y0_n, y1_n = float(ys.min()) / gh, float(ys.max() + 1) / gh
+        pad_x = max(0.02, (x1_n - x0_n) * 0.25)
+        pad_y = max(0.02, (y1_n - y0_n) * 0.25)
+        rx0, rx1 = max(0.0, x0_n - pad_x), min(1.0, x1_n + pad_x)
+        ry0, ry1 = max(0.0, y0_n - pad_y), min(1.0, y1_n + pad_y)
+        if (rx1 - rx0) < 0.08:
+            cx = 0.5 * (rx0 + rx1)
+            rx0 = max(0.0, cx - 0.04)
+            rx1 = min(1.0, rx0 + 0.08)
+        if (ry1 - ry0) < 0.10:
+            cy = 0.5 * (ry0 + ry1)
+            ry0 = max(0.0, cy - 0.05)
+            ry1 = min(1.0, ry0 + 0.10)
+        if (rx1 - rx0) > 0.28:
+            cx = (bx + 0.5) / gw
+            rx0 = max(0.0, cx - 0.10)
+            rx1 = min(1.0, rx0 + 0.20)
+        if (ry1 - ry0) > 0.28:
+            cy = (by + 0.5) / gh
+            ry0 = max(0.0, cy - 0.10)
+            ry1 = min(1.0, ry0 + 0.20)
+
+        cand_roi = RoiConfig(
+            x=round(rx0, 4),
+            y=round(ry0, 4),
+            w=round(rx1 - rx0, 4),
+            h=round(ry1 - ry0, 4),
+        )
+        vproc = EulerianLumaProcessor(roi=cand_roi, config=val_cfg)
+        last_v: ProcessedFrame | None = None
+        for s in samples:
+            last_v = vproc.process(s.luma_u8, s.timestamp, is_keyframe=s.is_keyframe)
+        if last_v is None or last_v.diagnostics.reject_reason != "ok":
+            continue
+        cand_bpm = last_v.bpm or last_v.diagnostics.candidate_bpm
+        if cand_bpm is None:
+            continue
+
+        cand_diag = last_v.diagnostics.to_dict()
+        cand_rms = _extract_gate_value(cand_diag, "rms", 0.0)
+        cand_snr = _extract_gate_value(cand_diag, "snr", 0.0)
+
+        ref_roi = _select_quiet_ref_roi(cell_rms, cand_roi, mx=mx, my=my)
+        ratio_p99 = 1.0
+        ratio_rms = 2.0
+        if ref_roi is not None:
+            rproc = EulerianLumaProcessor(roi=ref_roi, config=val_cfg)
+            last_r: ProcessedFrame | None = None
+            for s in samples:
+                last_r = rproc.process(s.luma_u8, s.timestamp, is_keyframe=s.is_keyframe)
+            if last_r is not None:
+                if last_r.bpm is not None:
+                    continue
+                ratio_p99 = last_v.band_p99 / (last_r.band_p99 + 1e-6)
+                ref_rms = _extract_gate_value(last_r.diagnostics.to_dict(), "rms", 0.0)
+                ratio_rms = cand_rms / (ref_rms + 1e-6)
+                if ratio_rms < 1.25:
+                    continue
+
+        rank = cand_snr * min(4.0, ratio_rms)
+        if rank > best_rank:
+            best_rank = rank
+            best_result = {
+                "found": True,
+                "roi": cand_roi.model_dump(),
+                "ref_roi": ref_roi.model_dump() if ref_roi is not None else None,
+                "bpm": round(float(cand_bpm), 1),
+                "snr": round(cand_snr, 1),
+                "ratio_p99": round(ratio_p99, 2),
+                "ratio_rms": round(ratio_rms, 2),
+                "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
+                "reason": "ok",
+            }
+
+    if best_result is not None:
+        return best_result
+
+    return {
+        "found": False,
+        "roi": None,
+        "ref_roi": None,
+        "bpm": None,
+        "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 1),
+        "reason": "No localized breathing signal passed quality gates (bed looks empty or quiet)",
+    }

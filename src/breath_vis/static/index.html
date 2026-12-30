@@ -515,6 +515,7 @@
           <button id="btn-tool-pan" class="tool-btn" type="button">Pan / Zoom</button>
         </div>
         <div class="tool-group">
+          <button id="btn-auto-roi" type="button" class="primary" title="Find localized breathing motion and quiet Ref Box from recent live video">Auto-ROI</button>
           <button id="btn-clear-ref" type="button" hidden>Clear Ref</button>
           <button id="btn-zoom-out" type="button" aria-label="Zoom out">&minus;</button>
           <span id="zoom-readout" class="zoom-readout">1.0&times;</span>
@@ -693,6 +694,7 @@
       frozen: false,
       frozenDuration: 0,
       bufferSeconds: 0,
+      overviewSeconds: 0,
       lastDiagnostics: null,
       lastRefStats: null,
       lastImgRefreshMs: 0,
@@ -874,6 +876,7 @@
       state.lastFrameSeq = -1;
       state.stalePolls = 0;
       state.bufferSeconds = 0;
+      state.overviewSeconds = 0;
       resetView();
       syncFeedSelector();
       try { localStorage.setItem(STORAGE_KEY, name); } catch (_) {}
@@ -1130,6 +1133,39 @@
     $("btn-tool-roi").addEventListener("click", () => setToolMode("roi"));
     $("btn-tool-ref").addEventListener("click", () => setToolMode("ref"));
     $("btn-tool-pan").addEventListener("click", () => setToolMode("pan"));
+    $("btn-auto-roi").addEventListener("click", async () => {
+      if (!state.current || state.frozen) return;
+      const btn = $("btn-auto-roi");
+      btn.disabled = true;
+      btn.textContent = "Scanning...";
+      try {
+        const resp = await fetch(
+          `/api/streams/${encodeURIComponent(state.current)}/auto-roi`,
+          { method: "POST" }
+        );
+        if (!resp.ok) {
+          $("video-hint").textContent = "Auto-ROI failed; check stream connection";
+          return;
+        }
+        const res = await resp.json();
+        if (res.found && res.roi) {
+          state.roi = res.roi;
+          if (res.ref_roi) state.refRoi = res.ref_roi;
+          syncControls();
+          syncUrlHash();
+          setDirty(true);
+          const ratioVal = res.ratio_rms || res.ratio_p99;
+          const ratioStr = ratioVal ? ` · Chest/Ref ${Number(ratioVal).toFixed(1)}×` : "";
+          $("video-hint").textContent =
+            `Auto-ROI locked ~${Number(res.bpm || 0).toFixed(0)} BPM${ratioStr} (${res.elapsed_ms}ms)`;
+        } else {
+          $("video-hint").textContent = res.reason || "No localized breathing signal detected";
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Auto-ROI";
+      }
+    });
     $("btn-clear-ref").addEventListener("click", () => {
       state.refRoi = null;
       syncControls();
@@ -1795,6 +1831,7 @@
         const t = await resp.json();
 
         state.bufferSeconds = Number(t.buffer_seconds || 0);
+        state.overviewSeconds = Number(t.overview_seconds || 0);
         updateFreezeUi();
 
         const statusEl = $("status-pill");
