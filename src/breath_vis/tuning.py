@@ -87,6 +87,9 @@ def replay_clip(
     ref_p99s: list[float] = []
     ref_false_bpms = 0
     last_ref_res: ProcessedFrame | None = None
+    peak_ref_res: ProcessedFrame | None = None
+    peak_ref_energy = -1.0
+    last_ref_u8: np.ndarray | None = None
 
     for idx, sample in enumerate(clip.samples):
         res = proc.process_patch(
@@ -117,9 +120,13 @@ def replay_clip(
                 is_keyframe=sample.is_keyframe,
             )
             last_ref_res = r_ref
+            last_ref_u8 = sample.ref_u8
             if elapsed >= 3.0:
                 ref_energies.append(r_ref.energy)
                 ref_p99s.append(r_ref.band_p99)
+                if not r_ref.gross_motion and r_ref.energy > peak_ref_energy:
+                    peak_ref_energy = r_ref.energy
+                    peak_ref_res = r_ref
             if elapsed >= 10.0 and idx % 5 == 0 and r_ref.bpm is not None:
                 ref_false_bpms += 1
 
@@ -181,11 +188,39 @@ def replay_clip(
     if last_ref_res is not None:
         ref_e = float(np.mean(ref_energies)) if ref_energies else last_ref_res.energy
         ref_p99 = float(np.mean(ref_p99s)) if ref_p99s else last_ref_res.band_p99
+        ref_lit_pct = 0.0
+        if last_ref_u8 is not None:
+            ref_render_src = peak_ref_res or last_ref_res
+            ref_bgr = cv2.cvtColor(last_ref_u8, cv2.COLOR_GRAY2BGR)
+            rh, rw = ref_bgr.shape[:2]
+            ref_frame = ProcessedFrame(
+                band=ref_render_src.band,
+                roi_pixels=(0, 0, rw, rh),
+                signal=ref_render_src.signal,
+                energy=ref_render_src.energy,
+                band_p99=last_ref_res.band_p99,
+                noise_sigma=last_ref_res.noise_sigma,
+                coherence=last_ref_res.coherence,
+                motion_metric=ref_render_src.motion_metric,
+                gross_motion=ref_render_src.gross_motion,
+                bpm=last_ref_res.bpm,
+                bpm_confidence=last_ref_res.bpm_confidence,
+                dt=ref_render_src.dt,
+                diagnostics=last_ref_res.diagnostics,
+            )
+            ref_rendered = render_overlay(
+                ref_bgr,
+                ref_frame,
+                config.model_copy(update={"show_roi_box": False, "show_hud": False}),
+            )
+            ref_diff = np.abs(ref_rendered.astype(np.int16) - ref_bgr.astype(np.int16)).max(axis=2)
+            ref_lit_pct = round(float(np.mean(ref_diff > 10)) * 100.0, 1)
         ref_stats = {
             "energy": round(ref_e, 4),
             "band_p99": round(ref_p99, 4),
             "bpm": last_ref_res.bpm,
             "false_bpm_ticks": ref_false_bpms,
+            "lit_pct": ref_lit_pct,
             "ratio_energy": round(mean_energy / (ref_e + 1e-6), 2),
             "ratio_p99": round(last_res.band_p99 / (ref_p99 + 1e-6), 2),
         }
@@ -224,27 +259,66 @@ def _score_replay(res: dict[str, Any]) -> float:
     snr = _extract_gate_value(diag, "snr", 0.0)
     lobe = _extract_gate_value(diag, "lobe_purity", 0.0)
     sub = _extract_gate_value(diag, "sub_drift", 1.0)
+    lit = float(res["lit_pct"])
+    ref = res.get("ref_stats")
+    has_lock = float(res["bpm_lock_pct"]) > 0.0
 
     score = 0.0
-    score += 55.0 * (res["bpm_lock_pct"] / 100.0)
-    score -= min(20.0, 2.5 * res["bpm_std"])
-    score += 10.0 * min(3.0, math.log10(max(1.0, snr + 1.0)))
-    score += 20.0 * lobe
-    if sub > 0.45:
-        score -= 12.0
-    lit = res["lit_pct"]
-    if 2.0 <= lit <= 35.0:
-        score += 8.0
-    elif lit > 60.0:
-        score -= 10.0
+    if has_lock:
+        score += 55.0 * (res["bpm_lock_pct"] / 100.0)
+        score -= min(20.0, 2.5 * res["bpm_std"])
+        score += 10.0 * min(3.0, math.log10(max(1.0, snr + 1.0)))
+        score += 20.0 * lobe
+        if sub > 0.45:
+            score -= 12.0
+        if 2.0 <= lit <= 35.0:
+            score += 8.0
+        elif lit > 60.0:
+            score -= 10.0
 
-    ref = res.get("ref_stats")
-    if ref is not None:
-        if ref["false_bpm_ticks"] > 0:
-            score -= 60.0
-        score += 10.0 * min(3.0, max(-1.0, ref["ratio_p99"] - 1.0))
+        if ref is not None:
+            if ref["false_bpm_ticks"] > 0:
+                score -= 60.0
+            score += 10.0 * min(3.0, max(-1.0, ref["ratio_p99"] - 1.0))
+            ref_lit = float(ref.get("lit_pct", 0.0))
+            if ref_lit <= 1.5:
+                score += 6.0
+            else:
+                score -= min(25.0, (ref_lit - 1.5) * 1.2)
+    else:
+        # Quiet / empty scene (no periodic breathing locked): prefer presets that
+        # suppress residual shimmer rather than rewarding empty-scene glow.
+        score -= min(30.0, lit * 1.5)
+        score -= min(10.0, float(res.get("band_p99", 0.0)) * 4.0)
+        if ref is not None:
+            if ref["false_bpm_ticks"] > 0:
+                score -= 60.0
+            ref_lit = float(ref.get("lit_pct", 0.0))
+            score -= min(20.0, ref_lit * 1.2)
 
     return round(score, 1)
+
+
+def _format_candidate_result(
+    label: str,
+    cfg: FilterConfig,
+    rep: dict[str, Any],
+) -> dict[str, Any]:
+    diag = rep["diagnostics"]
+    return {
+        "label": label,
+        "score": _score_replay(rep),
+        "bpm": rep["bpm"],
+        "candidate_bpm": diag.get("candidate_bpm"),
+        "bpm_lock_pct": rep["bpm_lock_pct"],
+        "bpm_std": rep["bpm_std"],
+        "snr": _extract_gate_value(diag, "snr", 0.0),
+        "lobe_purity": _extract_gate_value(diag, "lobe_purity", 0.0),
+        "lit_pct": rep["lit_pct"],
+        "reject_reason": diag.get("reject_reason"),
+        "ref_stats": rep["ref_stats"],
+        "filter": cfg.model_dump(mode="json"),
+    }
 
 
 def autotune_clip(
@@ -254,30 +328,68 @@ def autotune_clip(
     """Evaluate a bounded grid of filter presets on the frozen 20s clip and rank them."""
     patch_w = clip.samples[0].roi_u8.shape[1]
     pyr_levels = [0, 1] if patch_w <= 300 else [0, 1, 2]
+    base_floor = round(base_config.noise_floor, 2)
+    base_lvl = base_config.pyramid_level
 
-    candidates: list[tuple[str, FilterConfig]] = [("Current", base_config)]
+    # Evaluate Current first so noise_floor candidates can calibrate from measured p99/Ref.
+    base_rep = replay_clip(clip, base_config, include_preview=False)
+    results: list[dict[str, Any]] = [_format_candidate_result("Current", base_config, base_rep)]
+
+    def _spec_key(
+        lvl: int, lo: float, hi: float, blur: int, damp: float, floor: float
+    ) -> tuple[Any, ...]:
+        return (lvl, round(lo, 2), round(hi, 2), blur, round(damp, 2), round(floor, 2))
+
     seen: set[tuple[Any, ...]] = {
-        (
+        _spec_key(
             base_config.pyramid_level,
             base_config.low_hz,
             base_config.high_hz,
             base_config.spatial_blur_ksize,
             base_config.keyframe_damp,
+            base_config.noise_floor,
         )
     }
 
-    grid_specs: list[tuple[int, float, float, int, float]] = []
+    grid_specs: list[tuple[int, float, float, int, float, float]] = []
     for lvl in pyr_levels:
-        grid_specs.append((lvl, 0.20, 0.75, 5, 0.0))
-        grid_specs.append((lvl, 0.20, 0.85, 5, 0.0))
-        grid_specs.append((lvl, 0.20, 1.00, 5, 0.0))
-        grid_specs.append((lvl, 0.22, 0.85, 3, 0.0))
-        grid_specs.append((lvl, 0.22, 0.85, 7, 0.0))
-    # One damped variant for streams where I-frame flicker is stronger than motion.
-    grid_specs.append((pyr_levels[0], 0.20, 0.85, 5, 0.4))
+        grid_specs.append((lvl, 0.20, 0.75, 5, 0.0, base_floor))
+        grid_specs.append((lvl, 0.20, 0.85, 5, 0.0, base_floor))
+        grid_specs.append((lvl, 0.22, 0.85, 3, 0.0, base_floor))
+        grid_specs.append((lvl, 0.22, 0.85, 7, 0.0, base_floor))
 
-    for lvl, lo, hi, blur, damp in grid_specs:
-        key = (lvl, lo, hi, blur, damp)
+    # Keyframe-damped variants for streams where 1.0 Hz H.264 I-frame shimmer dominates.
+    grid_specs.append((base_lvl, 0.20, 0.85, 5, 0.45, base_floor))
+    grid_specs.append((base_lvl, 0.20, 0.85, 5, 0.75, base_floor))
+    grid_specs.append((pyr_levels[0], 0.20, 0.75, 5, 0.50, base_floor))
+
+    # Noise-floor suppression variants calibrated from the frozen clip (and Ref Box if set).
+    base_ref = base_rep.get("ref_stats")
+    if base_ref is not None:
+        ref_p99 = float(base_ref.get("band_p99", 0.0))
+        if ref_p99 > base_floor + 0.05:
+            ref_floor = min(1.80, round(ref_p99 * 1.10, 2))
+            grid_specs.append(
+                (
+                    base_lvl,
+                    base_config.low_hz,
+                    base_config.high_hz,
+                    base_config.spatial_blur_ksize,
+                    0.0,
+                    ref_floor,
+                )
+            )
+            damped_ref_floor = min(1.80, max(base_floor, round(ref_p99 * 0.85, 2)))
+            grid_specs.append((base_lvl, 0.20, 0.85, 5, 0.50, damped_ref_floor))
+
+    cur_p99 = float(base_rep.get("band_p99", 0.0))
+    quiet_floor = min(1.60, max(0.55, round(cur_p99 * 0.95, 2)))
+    grid_specs.append((base_lvl, 0.20, 0.85, 5, 0.50, max(base_floor, 0.45)))
+    grid_specs.append((base_lvl, 0.20, 0.85, 5, 0.75, max(base_floor, quiet_floor)))
+
+    candidates: list[tuple[str, FilterConfig]] = []
+    for lvl, lo, hi, blur, damp, floor in grid_specs:
+        key = _spec_key(lvl, lo, hi, blur, damp, floor)
         if key in seen:
             continue
         seen.add(key)
@@ -288,32 +400,17 @@ def autotune_clip(
                 "high_hz": hi,
                 "spatial_blur_ksize": blur,
                 "keyframe_damp": damp,
+                "noise_floor": floor,
             }
         )
-        damp_tag = f" damp={damp:.1f}" if damp > 0 else ""
-        label = f"L{lvl} {lo:.2f}-{hi:.2f}Hz blur={blur}{damp_tag}"
+        damp_tag = f" damp={damp:.2f}" if damp > 0 else ""
+        floor_tag = f" floor={floor:.2f}" if abs(floor - base_floor) >= 0.03 else ""
+        label = f"L{lvl} {lo:.2f}-{hi:.2f}Hz b{blur}{damp_tag}{floor_tag}"
         candidates.append((label, cfg))
 
-    results: list[dict[str, Any]] = []
     for label, cfg in candidates:
         rep = replay_clip(clip, cfg, include_preview=False)
-        diag = rep["diagnostics"]
-        results.append(
-            {
-                "label": label,
-                "score": _score_replay(rep),
-                "bpm": rep["bpm"],
-                "candidate_bpm": diag.get("candidate_bpm"),
-                "bpm_lock_pct": rep["bpm_lock_pct"],
-                "bpm_std": rep["bpm_std"],
-                "snr": _extract_gate_value(diag, "snr", 0.0),
-                "lobe_purity": _extract_gate_value(diag, "lobe_purity", 0.0),
-                "lit_pct": rep["lit_pct"],
-                "reject_reason": diag.get("reject_reason"),
-                "ref_stats": rep["ref_stats"],
-                "filter": cfg.model_dump(mode="json"),
-            }
-        )
+        results.append(_format_candidate_result(label, cfg, rep))
 
     results.sort(key=lambda item: item["score"], reverse=True)
     return results[:6]

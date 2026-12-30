@@ -1625,10 +1625,13 @@
         const bpmStr = c.bpm !== null && c.bpm !== undefined
           ? `${c.bpm.toFixed(1)}`
           : (c.candidate_bpm ? `(${c.candidate_bpm.toFixed(1)})` : "--");
+        const refLit = c.ref_stats && c.ref_stats.lit_pct !== undefined
+          ? ` (${Number(c.ref_stats.lit_pct).toFixed(0)}% lit)`
+          : "";
         const refStr = c.ref_stats
           ? (c.ref_stats.false_bpm_ticks > 0
               ? `FAIL (${c.ref_stats.false_bpm_ticks})`
-              : `${c.ref_stats.ratio_p99.toFixed(1)}×`)
+              : `${c.ref_stats.ratio_p99.toFixed(1)}×${refLit}`)
           : "—";
         tr.innerHTML =
           `<td>${c.label}</td>` +

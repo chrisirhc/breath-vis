@@ -105,6 +105,69 @@ def test_autotune_clip_ranks_presets_cleanly() -> None:
     assert top["bpm"] is not None
     assert 21.0 <= top["bpm"] <= 27.0
     assert top["ref_stats"]["false_bpm_ticks"] == 0
+    assert "lit_pct" in top["ref_stats"]
+
+
+def test_autotune_empty_shimmer_clip_prefers_quiet_damped_preset() -> None:
+    """On an empty scene with 1.0 Hz H.264 I-frame shimmer, Auto-Suggest should quiet the glow."""
+    rng = np.random.default_rng(29)
+    h, w = 120, 160
+    base = np.full((h, w), 115.0, dtype=np.float32)
+    ref_h, ref_w = 64, 64
+    ref_base = np.full((ref_h, ref_w), 110.0, dtype=np.float32)
+
+    samples: list[BufferedSample] = []
+    roi_blk = np.zeros((h, w), dtype=np.float32)
+    ref_blk = np.zeros((ref_h, ref_w), dtype=np.float32)
+    last_u8 = None
+    for i in range(160):
+        t = i / 10.0
+        is_kf = i % 10 == 0
+        if is_kf:
+            rc = rng.normal(0.0, 2.2, size=(h // 8, w // 8)).astype(np.float32)
+            roi_blk = np.repeat(np.repeat(rc, 8, axis=0), 8, axis=1)
+            fc = rng.normal(0.0, 2.2, size=(ref_h // 8, ref_w // 8)).astype(np.float32)
+            ref_blk = np.repeat(np.repeat(fc, 8, axis=0), 8, axis=1)
+        roi_u8 = np.clip(base + roi_blk + rng.normal(0.0, 0.2, size=(h, w)), 0, 255).astype(
+            np.uint8
+        )
+        ref_u8 = np.clip(
+            ref_base + ref_blk + rng.normal(0.0, 0.2, size=(ref_h, ref_w)), 0, 255
+        ).astype(np.uint8)
+        last_u8 = roi_u8
+        samples.append(
+            BufferedSample(
+                roi_u8=roi_u8,
+                global_median=115.0,
+                timestamp=t,
+                is_keyframe=is_kf,
+                ref_u8=ref_u8,
+            )
+        )
+
+    assert last_u8 is not None
+    clip = FrozenClip(
+        samples=samples,
+        preview_bgr=cv2.cvtColor(last_u8, cv2.COLOR_GRAY2BGR),
+        roi=RoiConfig(x=0.3, y=0.3, w=0.25, h=0.25),
+        ref_roi=RoiConfig(x=0.05, y=0.05, w=0.1, h=0.1),
+        created_monotonic=time.monotonic(),
+    )
+
+    noisy_base = FilterConfig(
+        pyramid_level=1,
+        low_hz=0.20,
+        high_hz=0.85,
+        keyframe_damp=0.0,
+        noise_floor=0.18,
+    )
+    baseline_rep = replay_clip(clip, noisy_base, include_preview=False)
+    ranked = autotune_clip(clip, noisy_base)
+    assert len(ranked) >= 2
+    top = ranked[0]
+    assert top["bpm"] is None
+    assert top["lit_pct"] < baseline_rep["lit_pct"]
+    assert top["filter"]["keyframe_damp"] > 0.0 or top["filter"]["noise_floor"] > 0.18
 
 
 def test_tuning_api_freeze_replay_autotune_and_ref_roi_lifecycle() -> None:
